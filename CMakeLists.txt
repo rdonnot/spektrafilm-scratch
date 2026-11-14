@@ -69,6 +69,8 @@ target_include_directories(SpektraBridge PUBLIC "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(SpektraBridge PUBLIC SpektraCore OpenGL32)
 
 # ---- The SPA plugin ---------------------------------------------------------
+# (only once its sources exist, so the bridge/harness can be built on their own)
+if(EXISTS "${CMAKE_SOURCE_DIR}/src/SpektraSpaPlugin.cpp" AND EXISTS "${CMAKE_SOURCE_DIR}/src/SpaParams.cpp")
 add_library(SpektraFilmSpa SHARED
     src/SpektraSpaPlugin.cpp
     src/SpaParams.cpp)
@@ -79,6 +81,7 @@ if(MSVC)
     target_compile_options(SpektraFilmSpa PRIVATE /W3 /EHa /bigobj)
 endif()
 spektra_copy_resources(SpektraFilmSpa)
+endif()
 
 # ---- Offscreen GL test harness (parity + timing, no SCRATCH needed) ---------
 if(EXISTS "${CMAKE_SOURCE_DIR}/tests/BridgeHarness.cpp")
@@ -98,6 +101,8 @@ endif()
 if(NOT DEFINED SCRATCH_PLUGIN_DIR)
     set(SCRATCH_PLUGIN_DIR "C:/ProgramData/Assimilator/plugin64/SpektraFilm")
 endif()
-install(TARGETS SpektraFilmSpa RUNTIME DESTINATION "${SCRATCH_PLUGIN_DIR}" LIBRARY DESTINATION "${SCRATCH_PLUGIN_DIR}")
+if(TARGET SpektraFilmSpa)
+    install(TARGETS SpektraFilmSpa RUNTIME DESTINATION "${SCRATCH_PLUGIN_DIR}" LIBRARY DESTINATION "${SCRATCH_PLUGIN_DIR}")
+endif()
 install(FILES ${SPEKTRA_SPV_FILES} DESTINATION "${SCRATCH_PLUGIN_DIR}/shaders")
 install(FILES ${SPEKTRA_DATA_FILES} DESTINATION "${SCRATCH_PLUGIN_DIR}")
