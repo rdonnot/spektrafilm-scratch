@@ -156,3 +156,39 @@ The legacy multi-pass grain chain stays selectable with `SPEKTRAFILM_VULKAN_GRAI
   `layerIndex(pixel, c) = c * width * height + pixel`, instead of `pixel * 9 + c` (coalesced
   accesses; bit-exact). Touches `sampleLayerA/B`, `resolveGrainSynthesisDensity`, and the
   op 1 / 7 / 11 / 2 / 3 writes and reads in `main()`.
+- Step 1: ops 7 (resolve density) and 12 (synthesis resolve) multiply by the micro structure
+  buffer only when frame int 29 (`kFrameIntGrainMicroMode`) is 1 (ops 4-6 ran).
+- Steps 2/3 (block before `main()`): `kOpProductionFused` 14, `kOpDensityTile` 15,
+  `kOpProductionFusedTile` 16, helpers `interpDensityLayers3`, `productionLayerFromInterp`,
+  `productionComponents`, `microStructureInline`, `resolveProductionLayers`, `productionFused`,
+  `productionFusedTile`, `densityTile`; frame ints 29 (micro mode: 0 none, 1 buffer, 2 inline) and
+  30 (layer tile apron); a `shared float grainShared[kGrainSharedFloats]` sized by specialisation
+  constant 0 (1 in the plain grain pipeline). At the top of `main()` the two tile ops run before the
+  per-thread bounds checks (they use `barrier()`); op 14 is dispatched next to op 1.
+
+### `src/SpektraVulkanRenderer.cpp` (grain optimisation)
+
+1. After `kVulkanGrainSpatialRadiusPx`: op ids 14-16, tile limits (layer R <= 4, density r <= 8),
+   shared sizes of the two tile pipelines, frame int indices 29/30.
+2. `kCoreFrameIntCount` 29 -> 31.
+3. `VulkanSharedBackend`: `grainLayerTilePipeline`, `grainDensityTilePipeline` members,
+   `createComputePipelineSpecU32()` (pipeline with specialisation constant 0), created after
+   `grainPipeline` in `createCorePipelines()`, destroyed next to it; `VulkanRenderer::Impl` copies
+   them like the other pipelines (members, reset, `bindBackend` copy).
+4. Before `resolvedEnlargerScale()`: `spaGrainLegacyImpl()` (env `SPEKTRAFILM_VULKAN_GRAIN_IMPL`),
+   `SpaGrainPlan` and `spaMakeGrainPlan()`: CPU replica of `grainLayerBlurSigma()` for the 9
+   components (skip ops 2/3 when every sigma <= 1e-4 or its neighbour weight exp(-0.5/sigma^2)
+   < 1e-3; `SPEKTRAFILM_VULKAN_GRAIN_SKIP_NEGLIGIBLE_BLUR=0` keeps them), micro structure gates
+   (ops 4-6 only when the micro noise is on), which fused ops apply, which buffers are needed.
+5. `renderCoreBootstrap()`, scratch allocation: the `grainMicroA/B` + `grainLayerA/B` allocation is
+   replaced by the plan-driven one; buffers the plan does not use are freed.
+6. `renderCoreBootstrap()`, frame ints: 29 and 30 from the plan.
+7. `renderCoreBootstrap()`, grain dispatch: a `dispatchGrainSpa` lambda (pipeline + `_pad1`) and a
+   new `else if (!spaGrain.legacy && (production || synthesis))` branch with the planned sequence
+   before the original production/synthesis branches (which now only run in legacy mode).
+
+### Tests
+
+- `tests/GrainCompare.cpp` (`SpektraGrainCompare`, CMake block before the params check): renders one
+  grain configuration (display or film-density output, optional grain parameter overrides) for
+  pixel A/B of `SPEKTRAFILM_VULKAN_GRAIN_IMPL=legacy` against the current path.

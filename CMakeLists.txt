@@ -145,6 +145,14 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/tests/QualityGate.cpp")
     spektra_copy_resources(SpektraQualityGate)
 endif()
 
+# ---- Grain A/B tool (opt-grain): one grain configuration -> float32 RGBA ----
+if(EXISTS "${CMAKE_SOURCE_DIR}/tests/GrainCompare.cpp")
+    add_executable(SpektraGrainCompare tests/GrainCompare.cpp)
+    target_link_libraries(SpektraGrainCompare PRIVATE SpektraCore)
+    target_include_directories(SpektraGrainCompare PRIVATE "${CMAKE_SOURCE_DIR}/tests")
+    spektra_copy_resources(SpektraGrainCompare)
+endif()
+
 # ---- Control/parameter check against a fake SCRATCH Ctrl suite (no GPU) -----
 if(EXISTS "${CMAKE_SOURCE_DIR}/src/SpaParams.cpp" AND EXISTS "${CMAKE_SOURCE_DIR}/tests/ParamsCheck.cpp")
     add_executable(SpektraParamsCheck tests/ParamsCheck.cpp src/SpaParams.cpp)
