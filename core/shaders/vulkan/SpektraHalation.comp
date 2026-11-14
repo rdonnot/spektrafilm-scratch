@@ -579,6 +579,11 @@ void spaFusedBounceX() {
   }
   const int p0 = apron + tx * 8;
   const uint xb = uint(xFirst) >> 3u;
+  const vec3 amount = max(vec3(
+    f(kFrameHalationStrengthR),
+    f(kFrameHalationStrengthG),
+    f(kFrameHalationStrengthB)
+  ), vec3(0.0)) * max(f(kFrameHalationAmount), 0.0);
   [[unroll]] for (int k = 0; k < 3; ++k) {
     const SpaGauss g = spaGauss(spaHalationSigma(kSigmaBounce, uint(k)), kBxRMax);
     vec3 value[8];
@@ -589,12 +594,19 @@ void spaFusedBounceX() {
       SPA_RING_BLUR8(vec3, g.radius, g.weight, g.ratio, g.ratioStep, spaBxLoad(rowBase, p0 - offset), spaBxLoad(rowBase, p0 + 7 + offset))
     }
     const uint base = spaPlaneBlockBase(uint(k), uint(y), xb) >> 2u;
-    buf1[base] = vec4(value[0].r, value[1].r, value[2].r, value[3].r);
-    buf1[base + 1u] = vec4(value[4].r, value[5].r, value[6].r, value[7].r);
-    buf1[base + 2u] = vec4(value[0].g, value[1].g, value[2].g, value[3].g);
-    buf1[base + 3u] = vec4(value[4].g, value[5].g, value[6].g, value[7].g);
-    buf1[base + 4u] = vec4(value[0].b, value[1].b, value[2].b, value[3].b);
-    buf1[base + 5u] = vec4(value[4].b, value[5].b, value[6].b, value[7].b);
+    // Channels with zero bounce strength are never read (bounce Y skips them): no write.
+    if (amount.r > 0.0) {
+      buf1[base] = vec4(value[0].r, value[1].r, value[2].r, value[3].r);
+      buf1[base + 1u] = vec4(value[4].r, value[5].r, value[6].r, value[7].r);
+    }
+    if (amount.g > 0.0) {
+      buf1[base + 2u] = vec4(value[0].g, value[1].g, value[2].g, value[3].g);
+      buf1[base + 3u] = vec4(value[4].g, value[5].g, value[6].g, value[7].g);
+    }
+    if (amount.b > 0.0) {
+      buf1[base + 4u] = vec4(value[0].b, value[1].b, value[2].b, value[3].b);
+      buf1[base + 5u] = vec4(value[4].b, value[5].b, value[6].b, value[7].b);
+    }
   }
 }
 
