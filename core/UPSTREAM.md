@@ -202,3 +202,32 @@ The legacy multi-pass grain chain stays selectable with `SPEKTRAFILM_VULKAN_GRAI
   (constant `kSpaGrainFusedSharedFloats`, created/destroyed/copied like the tile pipelines).
 - Step 5 (renderer, allocation block): with preview grain or no grain the `grainLayerA/B` and
   `grainMicroA/B` buffers are freed (upstream kept them cached after a production / synthesis frame).
+- Step 6 (block before `main()`): `kOpSynthesisLayersFast` 17, `synthesisCachedDensity` (one-pixel
+  cache of the cell density in private globals), `synthesisCellSeedFromX`, `synthesisSamplePoint`,
+  `synthesisIndicatorCached`, `synthesisLayerFast` with specialisation constant 1
+  (`kSynthesisPathMode`: 0 per-sample loop, 1 shared cells); op 17 is handled at the top of
+  `main()` (interleaved row bands: `_pad2` = stride << 16 | phase, `_pad1` = component mask).
+  Same output as op 11 (every sample point, cell range, distance test, seed and grain is the same
+  expression; the coverage is an "any", so the cell order does not matter).
+  Note: with both paths live in one pipeline (a runtime switch) the NVIDIA 595.79 driver computed
+  a wrong coverage from glslc's unoptimised SPIR-V (`glslc -O` fixed it; the cause was not
+  isolated), hence one pipeline per path.
+
+### `src/SpektraVulkanRenderer.cpp` (step 6)
+
+8. `createComputePipelineSpecU32()` takes an optional specialisation constant 1;
+   `grainSynthesisSamplePipeline` / `grainSynthesisUnionPipeline` (constant 1 = 0 / 1), created,
+   destroyed and copied like the other grain pipelines.
+9. `spaSynthesisUnionMask()` (next to `spaMakeGrainPlan()`): per component, shared cells when the
+   cost model says it is cheaper (double replica of `makeGrainSynthesisEval`; a speed decision
+   only), `SpaGrainPlan::synthesisUnionMask`; `SPEKTRAFILM_VULKAN_GRAIN_SYNTHESIS_UNION_MASK`
+   overrides it.
+10. Grain synthesis dispatch (in the step 1 branch): op 17 instead of op 11 (depth 3 when not
+    layered) and the TDR guard: the command buffer recorded so far is submitted (fence wait), then
+    op 17 runs over P interleaved row phases (bands of 8 rows; the first submit is one phase of ~64K
+    pixels at 48 samples), several phases per submit sized from the slowest phase measured so far
+    for `SPEKTRAFILM_VULKAN_GRAIN_SYNTHESIS_CHUNK_MS` (default 100 ms), each submit followed by a
+    fence wait, then the command buffer is reset and recording goes on. `spaGrainInputWaitDone`:
+    the device I/O input semaphore is waited on by the first of these submits, and the final
+    submit (device I/O block 12) skips it then. `SPEKTRAFILM_VULKAN_GRAIN_LOG=1` prints the number
+    of submits and the longest one.

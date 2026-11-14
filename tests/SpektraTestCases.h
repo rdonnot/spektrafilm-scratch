@@ -466,7 +466,7 @@ inline std::string describePass(const std::string &name) {
         {"grain", {"preview", "production_layers", "layer_blur_x", "layer_blur_y", "micro_source", "micro_blur_x",
                    "micro_blur_y", "resolve_density", "density_blur_x", "density_blur_y", "apply_controls",
                    "synthesis_layers", "synthesis_resolve_density", "copy_density", "production_fused",
-                   "density_tile_blur_apply", "production_fused_tile"}},
+                   "density_tile_blur_apply", "production_fused_tile", "synthesis_layers_fast"}},
     };
     std::string group = passGroup(name);
     if (group == "print_diffusion") group = "camera_diffusion";   // same op table

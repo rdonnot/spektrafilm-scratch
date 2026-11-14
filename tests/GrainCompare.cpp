@@ -6,6 +6,7 @@
 //            [--effects core|all|list] [--grain production|synthesis|preview]
 //            [--time T] [--output final|density] [--enlarger S] [--dye-clouds UM]
 //            [--micro-sigma-nm NM] [--micro-scale UM] [--final-blur UM] [--samples N]
+//            [--syn-ratio R] [--syn-quality Q] [--syn-sharpness S] [--syn-unlayered]
 //            [--gpu-ms]
 // --output density renders the film density with grain (RenderOutputMode 2) instead of the
 // display output. --gpu-ms prints the GPU time (Vulkan timestamps) of a second, profiled render.
@@ -25,6 +26,8 @@ int main(int argc, char **argv) {
     double time = 0.0;
     float enlarger = -1.0f, dyeClouds = -1.0f, microSigmaNm = -1.0f, microScale = -1.0f, finalBlur = -1.0f;
     int samples = -1;
+    float synRatio = -1.0f, synQuality = -1.0f, synSharpness = -1.0f;
+    bool synUnlayered = false;
     bool gpuMs = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -42,6 +45,10 @@ int main(int argc, char **argv) {
         else if (arg == "--micro-scale") microScale = static_cast<float>(std::atof(next().c_str()));
         else if (arg == "--final-blur") finalBlur = static_cast<float>(std::atof(next().c_str()));
         else if (arg == "--samples") samples = std::atoi(next().c_str());
+        else if (arg == "--syn-ratio") synRatio = static_cast<float>(std::atof(next().c_str()));
+        else if (arg == "--syn-quality") synQuality = static_cast<float>(std::atof(next().c_str()));
+        else if (arg == "--syn-sharpness") synSharpness = static_cast<float>(std::atof(next().c_str()));
+        else if (arg == "--syn-unlayered") synUnlayered = true;
         else if (arg == "--gpu-ms") gpuMs = true;
         else {
             std::fprintf(stderr, "unknown argument %s\n", arg.c_str());
@@ -67,6 +74,10 @@ int main(int argc, char **argv) {
     if (microScale >= 0.0f) params.grainMicroStructureScale = microScale;
     if (finalBlur >= 0.0f) params.grainFinalBlurUm = finalBlur;
     if (samples > 0) params.grainSynthesisSamples = samples;
+    if (synRatio >= 0.0f) params.grainSynthesisRadiusStdDevRatio = synRatio;
+    if (synQuality > 0.0f) params.grainSynthesisQuality = synQuality;
+    if (synSharpness > 0.0f) params.grainSynthesisSharpness = synSharpness;
+    if (synUnlayered) params.grainSynthesisLayered = false;
 
     std::vector<float> input;
     if (!readFloats(inputPath, static_cast<size_t>(width) * height * 4u, input)) {

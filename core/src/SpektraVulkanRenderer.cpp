@@ -1190,6 +1190,7 @@ constexpr uint32_t kVulkanGrainSpatialRadiusPx = 64u;
 constexpr uint32_t kGrainSpaOpProductionFused = 14u;
 constexpr uint32_t kGrainSpaOpDensityTile = 15u;
 constexpr uint32_t kGrainSpaOpProductionFusedTile = 16u;
+constexpr uint32_t kGrainSpaOpSynthesisLayersFast = 17u;
 constexpr uint32_t kSpaGrainLayerTileMaxRadius = 4u;
 constexpr uint32_t kSpaGrainDensityTileMaxRadius = 8u;
 // layer tile: 9 * (32 + 2R)(8 + 2R) + 9 * 32 * (8 + 2R) + 45 floats at R = 4
@@ -1524,6 +1525,8 @@ struct VulkanSharedBackend {
   VkPipeline grainLayerTilePipeline = VK_NULL_HANDLE;
   VkPipeline grainDensityTilePipeline = VK_NULL_HANDLE;
   VkPipeline grainFusedPipeline = VK_NULL_HANDLE;
+  VkPipeline grainSynthesisSamplePipeline = VK_NULL_HANDLE;
+  VkPipeline grainSynthesisUnionPipeline = VK_NULL_HANDLE;
   // SPA-EXT end
   uint64_t transientBudgetBytes = 0;
   // SPA-EXT begin: device I/O capabilities of the shared device
@@ -1843,16 +1846,22 @@ private:
   }
 
   // SPA-EXT begin: grain optimisation, compute pipeline with specialisation constant 0 (uint)
-  bool createComputePipelineSpecU32(VkShaderModule shaderModule, VkPipelineLayout layout, uint32_t constant0, VkPipeline &pipeline) {
-    VkSpecializationMapEntry entry{};
-    entry.constantID = 0u;
-    entry.offset = 0u;
-    entry.size = sizeof(uint32_t);
+  bool createComputePipelineSpecU32(
+    VkShaderModule shaderModule, VkPipelineLayout layout, uint32_t constant0, VkPipeline &pipeline, uint32_t constant1 = 0u
+  ) {
+    const uint32_t data[2] = {constant0, constant1};
+    VkSpecializationMapEntry entries[2]{};
+    entries[0].constantID = 0u;
+    entries[0].offset = 0u;
+    entries[0].size = sizeof(uint32_t);
+    entries[1].constantID = 1u;
+    entries[1].offset = sizeof(uint32_t);
+    entries[1].size = sizeof(uint32_t);
     VkSpecializationInfo specialization{};
-    specialization.mapEntryCount = 1u;
-    specialization.pMapEntries = &entry;
-    specialization.dataSize = sizeof(uint32_t);
-    specialization.pData = &constant0;
+    specialization.mapEntryCount = 2u;
+    specialization.pMapEntries = entries;
+    specialization.dataSize = sizeof(data);
+    specialization.pData = data;
 
     VkPipelineShaderStageCreateInfo stageInfo{};
     stageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -1979,7 +1988,9 @@ private:
            // SPA-EXT begin: grain optimisation tile pipelines (shared floats: layer tile R <= 4, density tile r <= 8)
            createComputePipelineSpecU32(grainShaderModule, corePipelineLayout, kSpaGrainLayerTileSharedFloats, grainLayerTilePipeline) &&
            createComputePipelineSpecU32(grainShaderModule, corePipelineLayout, kSpaGrainDensityTileSharedFloats, grainDensityTilePipeline) &&
-           createComputePipelineSpecU32(grainShaderModule, corePipelineLayout, kSpaGrainFusedSharedFloats, grainFusedPipeline);
+           createComputePipelineSpecU32(grainShaderModule, corePipelineLayout, kSpaGrainFusedSharedFloats, grainFusedPipeline) &&
+           createComputePipelineSpecU32(grainShaderModule, corePipelineLayout, 1u, grainSynthesisSamplePipeline, 0u) &&
+           createComputePipelineSpecU32(grainShaderModule, corePipelineLayout, 1u, grainSynthesisUnionPipeline, 1u);
            // SPA-EXT end
   }
 
@@ -2027,6 +2038,14 @@ private:
       if (grainFusedPipeline != VK_NULL_HANDLE) {
         vkDestroyPipeline(device, grainFusedPipeline, nullptr);
         grainFusedPipeline = VK_NULL_HANDLE;
+      }
+      if (grainSynthesisSamplePipeline != VK_NULL_HANDLE) {
+        vkDestroyPipeline(device, grainSynthesisSamplePipeline, nullptr);
+        grainSynthesisSamplePipeline = VK_NULL_HANDLE;
+      }
+      if (grainSynthesisUnionPipeline != VK_NULL_HANDLE) {
+        vkDestroyPipeline(device, grainSynthesisUnionPipeline, nullptr);
+        grainSynthesisUnionPipeline = VK_NULL_HANDLE;
       }
       // SPA-EXT end
       if (scannerPostPipeline != VK_NULL_HANDLE) {
@@ -2208,7 +2227,68 @@ struct SpaGrainPlan {
   bool densityTile = false;       // op 15 instead of ops 8 + 9 + 10/13
   bool needLayerA = true;
   bool needLayerB = true;
+  uint32_t synthesisUnionMask = 0u;  // op 17 components computed with the shared-cells path
 };
+
+// Per component of op 17: shared cells (union) when that is cheaper than the per-sample loop.
+// Only a speed decision (both paths give the same result); makeGrainSynthesisEval in double.
+uint32_t spaSynthesisUnionMask(const RenderParams &params) {
+  const double quality = std::clamp(static_cast<double>(params.grainSynthesisQuality), 0.25, 4.0);
+  const double samples = std::clamp(std::round(params.grainSynthesisSamples * quality), 1.0, 1024.0);
+  const double size = std::clamp(static_cast<double>(params.grainSynthesisSize), 0.25, 4.0);
+  const double sharpness = std::max(static_cast<double>(params.grainSynthesisSharpness), 0.25);
+  const double meanRadius = params.grainSynthesisMeanRadiusUm * size;
+  const double sigma = std::max(params.grainSynthesisObservationSigmaUm / sharpness, 0.0);
+  const double ratio = std::max(static_cast<double>(params.grainSynthesisRadiusStdDevRatio), 0.0);
+  const bool fixedRadius = ratio <= 1.0e-6;
+  const double cellSize = std::max(meanRadius * std::max(static_cast<double>(params.grainSynthesisCellSizeRatio), 0.05), 1.0e-4);
+  const double channelScale[3] = {params.grainSynthesisRadiusScaleR, params.grainSynthesisRadiusScaleG, params.grainSynthesisRadiusScaleB};
+  const double layerScale[3] = {params.grainSynthesisLayerScale0, params.grainSynthesisLayerScale1, params.grainSynthesisLayerScale2};
+  double quantileZ = 0.0;
+  if (!fixedRadius) {
+    const double q = std::clamp(static_cast<double>(params.grainSynthesisMaxRadiusQuantile), 1.0e-6, 1.0 - 1.0e-6);
+    double lo = -8.0;
+    double hi = 8.0;
+    for (int i = 0; i < 60; ++i) {
+      const double mid = 0.5 * (lo + hi);
+      if (0.5 * std::erfc(-mid / std::sqrt(2.0)) < q) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    quantileZ = 0.5 * (lo + hi);
+  }
+  uint32_t mask = 0u;
+  for (uint32_t component = 0u; component < 9u; ++component) {
+    const uint32_t layer = component / 3u;
+    const uint32_t channel = component % 3u;
+    const double scaledMean = std::max(
+      meanRadius * std::max(channelScale[channel], 1.0e-6) *
+        (params.grainSynthesisLayered ? std::max(layerScale[layer], 1.0e-6) : 1.0),
+      1.0e-6
+    );
+    double maxRadius = scaledMean;
+    if (!fixedRadius) {
+      const double logSigma = std::sqrt(std::log(1.0 + ratio * ratio));
+      const double logMean = std::log(scaledMean) - 0.5 * logSigma * logSigma;
+      maxRadius = std::max(std::exp(logMean + logSigma * quantileZ), scaledMean);
+    }
+    const double meanArea = 3.14159265359 * scaledMean * scaledMean * (1.0 + (fixedRadius ? 0.0 : ratio * ratio));
+    const double lambdaAtUnitDensity = 2.302585093 / std::max(meanArea, 1.0e-12) * cellSize * cellSize;
+    const double r = maxRadius / cellSize;
+    const double perSample = samples * 3.14159265359 * (r + 0.7) * (r + 0.7);
+    const double box = std::pow(2.0 * r + 5.0 * sigma / cellSize + 1.0, 2.0);
+    // calibrated on the RTX 5080 Laptop (2026-11-14): a shared cell ~1.5 per-sample cell visits, a
+    // sample test of a grain-bearing cell ~0.5
+    const double unionCost = box * (1.5 + std::min(lambdaAtUnitDensity, 1.0) * std::min(samples, 64.0) * 0.5) *
+      std::ceil(samples / 64.0);
+    if (unionCost < perSample) {
+      mask |= 1u << component;
+    }
+  }
+  return mask;
+}
 
 SpaGrainPlan spaMakeGrainPlan(
   const RenderParams &params,
@@ -2289,6 +2369,12 @@ SpaGrainPlan spaMakeGrainPlan(
 
   plan.needLayerA = !plan.fused;
   plan.needLayerB = !plan.fused && !plan.layerBlurSkip;
+  plan.synthesisUnionMask = synthesis ? spaSynthesisUnionMask(params) : 0u;
+  // SPEKTRAFILM_VULKAN_GRAIN_SYNTHESIS_UNION_MASK=<bits>: force the op 17 path per component (A/B, timing)
+  static const std::string unionMaskOverride = envString("SPEKTRAFILM_VULKAN_GRAIN_SYNTHESIS_UNION_MASK", "");
+  if (!unionMaskOverride.empty()) {
+    plan.synthesisUnionMask = static_cast<uint32_t>(std::strtoul(unionMaskOverride.c_str(), nullptr, 0)) & 0x1ffu;
+  }
   return plan;
 }
 // SPA-EXT end
@@ -3115,6 +3201,8 @@ struct VulkanRenderer::Impl {
   VkPipeline grainLayerTilePipeline = VK_NULL_HANDLE;
   VkPipeline grainDensityTilePipeline = VK_NULL_HANDLE;
   VkPipeline grainFusedPipeline = VK_NULL_HANDLE;
+  VkPipeline grainSynthesisSamplePipeline = VK_NULL_HANDLE;
+  VkPipeline grainSynthesisUnionPipeline = VK_NULL_HANDLE;
   // SPA-EXT end
   CoreFrameResources coreFrame;
   StaticFilmResources staticFilm;
@@ -3685,6 +3773,8 @@ void VulkanRenderer::Impl::clearBackendAliases() {
   grainLayerTilePipeline = VK_NULL_HANDLE;
   grainDensityTilePipeline = VK_NULL_HANDLE;
   grainFusedPipeline = VK_NULL_HANDLE;
+  grainSynthesisSamplePipeline = VK_NULL_HANDLE;
+  grainSynthesisUnionPipeline = VK_NULL_HANDLE;
   // SPA-EXT end
   queueIndex = 0u;
 }
@@ -3730,6 +3820,8 @@ bool VulkanRenderer::Impl::attachBackend() {
   grainLayerTilePipeline = backend->grainLayerTilePipeline;
   grainDensityTilePipeline = backend->grainDensityTilePipeline;
   grainFusedPipeline = backend->grainFusedPipeline;
+  grainSynthesisSamplePipeline = backend->grainSynthesisSamplePipeline;
+  grainSynthesisUnionPipeline = backend->grainSynthesisUnionPipeline;
   // SPA-EXT end
   return createCommandPool();
 }
@@ -7127,19 +7219,28 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     consumeSpatialRadius(dirRadius);
   }
 
+  // SPA-EXT begin: grain optimisation: grain synthesis runs in several submits (TDR guard); the
+  // device I/O input semaphore is then waited on by the first of them, not by the final submit
+  bool spaGrainInputWaitDone = false;
+  // SPA-EXT end
   if (grainPath) {
     insertComputeBarrier();
     // SPA-EXT begin: grain optimisation dispatch sequence (SPEKTRAFILM_VULKAN_GRAIN_IMPL=legacy keeps the original)
-    auto dispatchGrainSpa = [&](VkPipeline pipeline, VkDescriptorSet descriptorSet, uint32_t operation, uint32_t pad1) {
+    auto dispatchGrainSpa = [&](
+      VkPipeline pipeline, VkDescriptorSet descriptorSet, uint32_t operation, uint32_t pad1, uint32_t depth = 1u,
+      bool barrier = true, uint32_t pad2 = 0u, uint32_t groupsX = 0u, uint32_t groupsY = 0u
+    ) {
       pushConstants._pad0 = operation;
       pushConstants._pad1 = pad1;
-      pushConstants._pad2 = 0u;
+      pushConstants._pad2 = pad2;
       vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
       vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, corePipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
       vkCmdPushConstants(commandBuffer, corePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstants), &pushConstants);
-      vkCmdDispatch(commandBuffer, activeGroupsX(), activeGroupsY(), 1u);
-      spaProfileMark("grain", operation, 0, -1, 0, -1, pushConstants.activeWidth, pushConstants.activeHeight, 1u);
-      insertComputeBarrier();
+      vkCmdDispatch(commandBuffer, groupsX != 0u ? groupsX : activeGroupsX(), groupsY != 0u ? groupsY : activeGroupsY(), depth);
+      spaProfileMark("grain", operation, 0, -1, 0, -1, pushConstants.activeWidth, pushConstants.activeHeight, depth);
+      if (barrier) {
+        insertComputeBarrier();
+      }
     };
     // SPA-EXT end
     if (previewGrainPath) {
@@ -7151,11 +7252,131 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
       } else if (productionGrainPath && spaGrain.fused) {
         dispatchGrainSpa(grainFusedPipeline, coreFrame.grainDescriptorSets[1], kGrainSpaOpProductionFused, 0u);
       } else {
-        dispatchGrain(
-          coreFrame.grainDescriptorSets[1],
-          productionGrainPath ? kGrainOpProductionLayers : kGrainOpSynthesisLayers,
-          9u
-        );
+        if (productionGrainPath) {
+          dispatchGrain(coreFrame.grainDescriptorSets[1], kGrainOpProductionLayers, 9u);
+        } else {
+          // step 6: op 17 (same output as op 11) in two pipelines (per-sample / shared cells), each
+          // for its components (_pad1 mask); only the 3 layer-0 components when not layered
+          const uint32_t depth = params.grainSynthesisLayered ? 9u : 3u;
+          const uint32_t all = (1u << depth) - 1u;
+          const uint32_t unionMask = spaGrain.synthesisUnionMask & all;
+          // TDR guard: a GPU submit that runs for seconds resets the device (Windows TdrDelay 2 s).
+          // Everything recorded so far is submitted first, then op 17 runs in row chunks, one submit
+          // and fence wait each. The first chunk is ~64K pixels at 48 samples (scaled by the sample
+          // count); each next one is sized from the measured time of the previous one for ~100 ms.
+          auto spaSubmitAndContinue = [&](double &submitMs) -> bool {
+            VkResult spaResult = vkEndCommandBuffer(commandBuffer);
+            if (spaResult != VK_SUCCESS) {
+              lastError = vkError("vkEndCommandBuffer(grain synthesis chunk)", spaResult);
+              return false;
+            }
+            VkFence spaFence = coreFrame.fence;
+            spaResult = vkResetFences(device, 1, &spaFence);
+            if (spaResult != VK_SUCCESS) {
+              lastError = vkError("vkResetFences(grain synthesis chunk)", spaResult);
+              return false;
+            }
+            VkSubmitInfo spaSubmit{};
+            spaSubmit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            spaSubmit.commandBufferCount = 1;
+            spaSubmit.pCommandBuffers = &commandBuffer;
+            const VkPipelineStageFlags spaWaitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            if (!spaGrainInputWaitDone && spaDeviceIoActive && spaOptions.waitInputReady && spaInputReady != VK_NULL_HANDLE) {
+              spaSubmit.waitSemaphoreCount = 1;
+              spaSubmit.pWaitSemaphores = &spaInputReady;
+              spaSubmit.pWaitDstStageMask = &spaWaitStage;
+            }
+            spaGrainInputWaitDone = true;
+            const PerfClock::time_point spaStart = PerfClock::now();
+            spaResult = backend ? backend->submit(queueIndex, spaSubmit, spaFence) : VK_ERROR_INITIALIZATION_FAILED;
+            if (spaResult != VK_SUCCESS) {
+              lastError = vkError("vkQueueSubmit(grain synthesis chunk)", spaResult);
+              return false;
+            }
+            spaResult = vkWaitForFences(device, 1, &spaFence, VK_TRUE, UINT64_MAX);
+            submitMs = elapsedMilliseconds(spaStart, PerfClock::now());
+            if (spaResult != VK_SUCCESS) {
+              lastError = vkError("vkWaitForFences(grain synthesis chunk)", spaResult);
+              return false;
+            }
+            spaResult = vkResetCommandBuffer(commandBuffer, 0);
+            if (spaResult != VK_SUCCESS) {
+              lastError = vkError("vkResetCommandBuffer(grain synthesis chunk)", spaResult);
+              return false;
+            }
+            spaResult = vkBeginCommandBuffer(commandBuffer, &beginInfo);
+            if (spaResult != VK_SUCCESS) {
+              lastError = vkError("vkBeginCommandBuffer(grain synthesis chunk)", spaResult);
+              return false;
+            }
+            return true;
+          };
+          double spaChunkMs = 0.0;
+          if (!spaSubmitAndContinue(spaChunkMs)) {
+            return false;
+          }
+          // 32x8 work group tiles of the active rect in raster order, interleaved: phase p of P covers
+          // tiles p, p + P, p + 2P, ...
+          const uint32_t spaHeight = std::max(pushConstants.activeHeight, 1u);
+          const uint32_t spaTiles = activeGroupsX() * activeGroupsY();
+          const double spaSamples = std::clamp(
+            std::round(static_cast<double>(params.grainSynthesisSamples) *
+                       std::clamp(static_cast<double>(params.grainSynthesisQuality), 0.25, 4.0)),
+            1.0,
+            1024.0
+          );
+          // SPEKTRAFILM_VULKAN_GRAIN_SYNTHESIS_CHUNK_MS: target per submit (default 100, 5..400)
+          static const double spaTargetMs = std::clamp(
+            std::atof(envString("SPEKTRAFILM_VULKAN_GRAIN_SYNTHESIS_CHUNK_MS", "100").c_str()), 5.0, 400.0
+          );
+          // first submit (probe): one phase of ~16K pixel-layers (of 9) at 48 samples
+          const double spaPixels = static_cast<double>(std::max(pushConstants.activeWidth, 1u)) * spaHeight * (depth / 9.0);
+          const uint32_t spaPhases = static_cast<uint32_t>(
+            std::clamp(std::round(spaPixels / (16384.0 * 48.0 / spaSamples)), 1.0, std::min(static_cast<double>(spaTiles), 65535.0))
+          );
+          uint32_t spaChunkCount = 0u;
+          double spaMaxChunkMs = 0.0;
+          double spaPhaseMs = -1.0;
+          for (uint32_t phase = 0u; phase < spaPhases;) {
+            const uint32_t count = spaPhaseMs < 0.0
+              ? 1u
+              : static_cast<uint32_t>(std::clamp(std::floor(spaTargetMs / std::max(spaPhaseMs, 1.0e-3)), 1.0, static_cast<double>(spaPhases - phase)));
+            {
+              // one dispatch per path over phases phase .. phase + count - 1
+              const uint32_t perPhase = (spaTiles - phase + spaPhases - 1u) / spaPhases;
+              const uint32_t groups = perPhase * count;
+              const uint32_t groupsX = std::min(groups, 4096u);
+              const uint32_t groupsY = (groups + 4095u) / 4096u;
+              const uint32_t pad2 = (spaPhases << 16u) | phase;
+              if ((all & ~unionMask) != 0u) {
+                // no barrier between the two: they write different components
+                dispatchGrainSpa(
+                  grainSynthesisSamplePipeline, coreFrame.grainDescriptorSets[1], kGrainSpaOpSynthesisLayersFast,
+                  (count << 9u) | (all & ~unionMask), depth, unionMask == 0u, pad2, groupsX, groupsY
+                );
+              }
+              if (unionMask != 0u) {
+                dispatchGrainSpa(
+                  grainSynthesisUnionPipeline, coreFrame.grainDescriptorSets[1], kGrainSpaOpSynthesisLayersFast,
+                  (count << 9u) | unionMask, depth, true, pad2, groupsX, groupsY
+                );
+              }
+            }
+            if (!spaSubmitAndContinue(spaChunkMs)) {
+              return false;
+            }
+            phase += count;
+            ++spaChunkCount;
+            spaMaxChunkMs = std::max(spaMaxChunkMs, spaChunkMs);
+            // the phases see the same mix of content: plan from the slowest phase seen so far
+            spaPhaseMs = std::max(spaPhaseMs, spaChunkMs / count);
+          }
+          static const bool spaGrainLog = envFlagEnabledOrDefault("SPEKTRAFILM_VULKAN_GRAIN_LOG", false);
+          if (spaGrainLog) {
+            std::fprintf(stderr, "[grain] synthesis %ux%u: %u tile phases, %u chunk submits, longest %.1f ms\n",
+                         pushConstants.activeWidth, spaHeight, spaPhases, spaChunkCount, spaMaxChunkMs);
+          }
+        }
         if (!spaGrain.layerBlurSkip) {
           dispatchGrain(coreFrame.grainDescriptorSets[1], kGrainOpLayerBlurX, 9u);
           dispatchGrain(coreFrame.grainDescriptorSets[1], kGrainOpLayerBlurY, 9u);
@@ -7482,7 +7703,7 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
   submitInfo.pCommandBuffers = &commandBuffer;
   // SPA-EXT begin: device I/O mode: optional cross-API semaphores (GL -> Vulkan, Vulkan -> GL)
   const VkPipelineStageFlags spaWaitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-  if (spaDeviceIoActive && spaOptions.waitInputReady && spaInputReady != VK_NULL_HANDLE) {
+  if (spaDeviceIoActive && spaOptions.waitInputReady && spaInputReady != VK_NULL_HANDLE && !spaGrainInputWaitDone) {
     submitInfo.waitSemaphoreCount = 1;
     submitInfo.pWaitSemaphores = &spaInputReady;
     submitInfo.pWaitDstStageMask = &spaWaitStage;
