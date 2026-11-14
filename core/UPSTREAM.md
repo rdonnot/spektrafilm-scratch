@@ -150,3 +150,42 @@ reference look (gate: `camera_diffusion`, `print_diffusion`, `dir` cases). Block
 1. `Impl::Impl()`, after the upstream `SPEKTRAFILM_VULKAN_DIFFUSION_GROUP_SIZE` parse: default
    group size 4 instead of 2 when the env var is unset (exact: same per-pixel fp32 order, fewer
    passes). Only the legacy diffusion path uses the group size.
+
+2. New shaders `shaders/vulkan/SpektraDiffusionFast.comp` and `SpektraDirFast.comp` (new files,
+   no upstream counterpart; one pipeline per op via specialisation constant 0). Same look as
+   `SpektraDiffusion.comp` / `SpektraDir.comp`, exact up to float reordering:
+   - diffusion: one box-pyramid pass (s=2/4/8 averages, bit-exact with the legacy downsample),
+     per level an X pass of all its components from a shared row strip and a register-blocked Y
+     pass writing one weighted rgb sum per level; at full resolution X/Y passes in chunks of
+     `SPEKTRAFILM_VULKAN_DIFFUSION_CHUNK` (default 4) components (packed rgb planes, partial sums
+     in the destination), the last Y pass adds the bilinear level sums (the legacy upsample is
+     linear) and resolves; the camera raw-to-log pass is fused into it when halation is off;
+   - DIR: X pass computes the correction from density on the fly and blurs the base and the three
+     tail sigmas from one strip; Y pass sums the four planes (legacy order) and redevelops; without
+     DIR blur, one pass (correction + redevelop).
+   Weight tables (normalised, legacy radius and exp-ratio recurrence) are built on the CPU.
+   `SPEKTRAFILM_VULKAN_BLUR_IMPL=legacy` selects the legacy passes (flag shared with the
+   halation/scanner-post work, read by `spaDiffusionDirLegacyBlur()`).
+3. `src/SpektraVulkanRenderer.cpp` blocks:
+   - after `makeDirCorrectedDensityCurves()`: `spaDiffusionDirLegacyBlur()`, table structs
+     (`SpaBlurEntryGpu`, `SpaBlurTablesGpu`, std430 mirror of the shaders), `SpaBlurPlan`,
+     `spaAppendGaussianWeights()`, `buildSpaDiffusionPlan()`, `buildSpaDirPlan()`;
+   - `VulkanSharedBackend`: members (after the device I/O block), `spaCreateOpPipeline()`,
+     `spaCreateBlurFastPipelines()` / `spaDestroyBlurFastPipelines()` (after
+     `createComputePipeline()`), the create call before the final `return` of
+     `createCorePipelines()` (optional: a failure leaves the legacy path), the destroy call in
+     `cleanup()` before the core pipeline layout;
+   - `CoreFrameResources`: `spaBlurPlanes` (shared by diffusion and DIR), `spaDiffusionPyramid`,
+     `spaDiffusionLevelSums`, three table buffers; counted in `transientAllocationBytes()` and
+     destroyed in `destroyCoreFrameResources()`;
+   - `renderCoreBootstrap()`: plans after `halationPassEnabled`; allocation (fast buffers, legacy
+     diffusion temporaries wrapped in `if (!spaDiffusionFast) { ... }`, DIR A/B/C skipped via an
+     `if (spaDirFast) {...} else` in front of the upstream allocation); table uploads (inside and
+     after the DIR upload block); descriptor infos redirected to the fast buffers (after the
+     diffusion downsample infos and after the DIR correction infos) and a second
+     `vkUpdateDescriptorSets` for bindings 7/8 right after the main one; `spaDispatchBlurStep`
+     after the `dispatchDir` lambda; the camera, print and DIR sequences wrapped in
+     `if (fast) {...} else {legacy}` (two blocks each, open and close; the raw-to-log dispatch gets
+     an `if (!spaDiffusionFast)` prefix).
+   Profiler pass names: diffusion `op14` pyramid, `op15` blur_x, `op16` blur_y; DIR `op7` blur_x,
+   `op8` blur_y_redevelop, `op9` direct; `c` = table entry.

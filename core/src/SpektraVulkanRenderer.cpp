@@ -1511,6 +1511,14 @@ struct VulkanSharedBackend {
   std::array<uint8_t, VK_LUID_SIZE> luid{};
   std::string selectionNote;
   // SPA-EXT end
+  // SPA-EXT begin: diffusion / DIR fast blur pipelines, one per op (specialisation constant 0).
+  // Optional: when they fail to build the renderer uses the legacy passes.
+  VkShaderModule spaDiffusionFastShaderModule = VK_NULL_HANDLE;
+  VkShaderModule spaDirFastShaderModule = VK_NULL_HANDLE;
+  std::array<VkPipeline, 3> spaDiffusionFastPipelines{};
+  std::array<VkPipeline, 3> spaDirFastPipelines{};
+  bool spaBlurFastAvailable = false;
+  // SPA-EXT end
 
   explicit VulkanSharedBackend(uint32_t backendGeneration) : generation(backendGeneration) {
     initialize();
@@ -1820,6 +1828,68 @@ private:
     return true;
   }
 
+  // SPA-EXT begin: diffusion / DIR fast blur pipelines
+  bool spaCreateOpPipeline(VkShaderModule shaderModule, uint32_t op, VkPipeline &pipeline) {
+    VkSpecializationMapEntry mapEntry{};
+    mapEntry.constantID = 0u;
+    mapEntry.offset = 0u;
+    mapEntry.size = sizeof(uint32_t);
+    VkSpecializationInfo specialization{};
+    specialization.mapEntryCount = 1u;
+    specialization.pMapEntries = &mapEntry;
+    specialization.dataSize = sizeof(uint32_t);
+    specialization.pData = &op;
+    VkPipelineShaderStageCreateInfo stageInfo{};
+    stageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stageInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    stageInfo.module = shaderModule;
+    stageInfo.pName = "main";
+    stageInfo.pSpecializationInfo = &specialization;
+    VkComputePipelineCreateInfo pipelineInfo{};
+    pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    pipelineInfo.stage = stageInfo;
+    pipelineInfo.layout = corePipelineLayout;
+    return vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline) == VK_SUCCESS;
+  }
+
+  void spaCreateBlurFastPipelines() {
+    spaBlurFastAvailable = false;
+    const std::string savedError = lastError;
+    bool ok = loadShaderModule("shaders/SpektraDiffusionFast.comp.spv", spaDiffusionFastShaderModule) &&
+      loadShaderModule("shaders/SpektraDirFast.comp.spv", spaDirFastShaderModule);
+    for (uint32_t op = 0u; ok && op < 3u; ++op) {
+      ok = spaCreateOpPipeline(spaDiffusionFastShaderModule, op, spaDiffusionFastPipelines[op]) &&
+        spaCreateOpPipeline(spaDirFastShaderModule, op, spaDirFastPipelines[op]);
+    }
+    lastError = savedError;
+    spaBlurFastAvailable = ok;
+  }
+
+  void spaDestroyBlurFastPipelines() {
+    for (VkPipeline &pipeline : spaDiffusionFastPipelines) {
+      if (pipeline != VK_NULL_HANDLE) {
+        vkDestroyPipeline(device, pipeline, nullptr);
+        pipeline = VK_NULL_HANDLE;
+      }
+    }
+    for (VkPipeline &pipeline : spaDirFastPipelines) {
+      if (pipeline != VK_NULL_HANDLE) {
+        vkDestroyPipeline(device, pipeline, nullptr);
+        pipeline = VK_NULL_HANDLE;
+      }
+    }
+    if (spaDiffusionFastShaderModule != VK_NULL_HANDLE) {
+      vkDestroyShaderModule(device, spaDiffusionFastShaderModule, nullptr);
+      spaDiffusionFastShaderModule = VK_NULL_HANDLE;
+    }
+    if (spaDirFastShaderModule != VK_NULL_HANDLE) {
+      vkDestroyShaderModule(device, spaDirFastShaderModule, nullptr);
+      spaDirFastShaderModule = VK_NULL_HANDLE;
+    }
+    spaBlurFastAvailable = false;
+  }
+  // SPA-EXT end
+
   bool createCopyPipeline() {
     if (!loadShaderModule("shaders/SpektraCopy.comp.spv", copyShaderModule) ||
         !loadShaderModule("shaders/SpektraFormatConvert.comp.spv", formatConvertShaderModule)) {
@@ -1914,6 +1984,9 @@ private:
       return false;
     }
 
+    // SPA-EXT begin: diffusion / DIR fast blur pipelines (optional, legacy passes are the fallback)
+    spaCreateBlurFastPipelines();
+    // SPA-EXT end
     return createComputePipeline(filmExposureShaderModule, corePipelineLayout, filmExposurePipeline) &&
            createComputePipeline(curveDevelopShaderModule, corePipelineLayout, curveDevelopPipeline) &&
            createComputePipeline(printScanShaderModule, corePipelineLayout, printScanPipeline) &&
@@ -1988,6 +2061,9 @@ private:
         vkDestroyShaderModule(device, grainShaderModule, nullptr);
         grainShaderModule = VK_NULL_HANDLE;
       }
+      // SPA-EXT begin: diffusion / DIR fast blur pipelines
+      spaDestroyBlurFastPipelines();
+      // SPA-EXT end
       if (corePipelineLayout != VK_NULL_HANDLE) {
         vkDestroyPipelineLayout(device, corePipelineLayout, nullptr);
         corePipelineLayout = VK_NULL_HANDLE;
@@ -2679,6 +2755,294 @@ std::vector<float> makeDirCorrectedDensityCurves(
   return corrected;
 }
 
+// SPA-EXT begin: diffusion / DIR fast blur (SpektraDiffusionFast.comp, SpektraDirFast.comp).
+// Same look as the legacy passes (exact up to float reordering): see core/UPSTREAM.md.
+// SPEKTRAFILM_VULKAN_BLUR_IMPL=legacy selects the legacy passes (flag shared with the
+// halation / scanner-post work).
+bool spaDiffusionDirLegacyBlur() {
+  const char *text = std::getenv("SPEKTRAFILM_VULKAN_BLUR_IMPL");
+  return text && std::strcmp(text, "legacy") == 0;
+}
+
+constexpr uint32_t kSpaBlurMaxComponents = 4u;    // per table entry (SpektraDiffusionFast.comp kMaxComponents)
+constexpr uint32_t kSpaDirMaxComponents = 4u;     // SpektraDirFast.comp kMaxComponents
+constexpr uint32_t kSpaBlurMaxEntries = 40u;
+constexpr uint32_t kSpaBlurGroup = 128u;          // local_size_x of both shaders
+constexpr uint32_t kSpaBlurTile = 512u;           // X pass: pixels per workgroup row (128 x 4)
+constexpr uint32_t kSpaBlurRows = 16u;            // Y pass: rows per thread (both shaders kRows)
+constexpr uint32_t kSpaBlurFlagSourceFull = 1u;
+constexpr uint32_t kSpaBlurFlagAccumulate = 2u;
+constexpr uint32_t kSpaBlurFlagFinal = 4u;
+constexpr uint32_t kSpaBlurFlagLog = 8u;
+constexpr uint32_t kSpaBlurFlagToDestination = 16u;
+enum : uint32_t {
+  kSpaDiffusionOpPyramid = 0u,
+  kSpaDiffusionOpBlurX = 1u,
+  kSpaDiffusionOpBlurY = 2u,
+  kSpaDirOpBlurX = 0u,
+  kSpaDirOpBlurYRedevelop = 1u,
+  kSpaDirOpDirect = 2u,
+};
+
+// std430 mirror of BlurEntry / BlurTables in the fast shaders.
+struct SpaBlurEntryGpu {
+  uint32_t count = 0;
+  uint32_t rmax = 0;
+  uint32_t srcOffset = 0;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t flags = 0;
+  uint32_t dstOffset = 0;
+  uint32_t scale = 1;
+  uint32_t wOff[8]{};
+  uint32_t rad[8]{};
+  float cw[8][4]{};
+};
+static_assert(sizeof(SpaBlurEntryGpu) == 224u);
+
+struct SpaBlurTablesGpu {
+  uint32_t header[4]{};
+  uint32_t levels[3][4]{};   // slot i = scale 2 << i: present, pixel offset, width, height
+  SpaBlurEntryGpu entries[kSpaBlurMaxEntries];
+};
+static_assert(sizeof(SpaBlurTablesGpu) == 64u + 224u * kSpaBlurMaxEntries);
+
+struct SpaBlurPlan {
+  struct Step {
+    uint32_t op = 0;
+    uint32_t entry = 0;
+    bool fullRes = false;    // dispatch over the active rect (else over width x height below)
+    uint32_t width = 0;
+    uint32_t height = 0;
+  };
+  bool valid = false;
+  SpaBlurTablesGpu tables{};
+  std::vector<float> weights;
+  std::vector<Step> steps;
+  uint64_t planeFloats = 0;   // packed rgb planes buffer (floats)
+  uint64_t levelFloats = 0;   // pyramid / level sums buffers (floats each)
+  uint32_t planeCount = 0;    // max planes alive at once (VRAM report)
+
+  std::vector<uint8_t> bytes() const {
+    std::vector<uint8_t> out(sizeof(SpaBlurTablesGpu) + weights.size() * sizeof(float));
+    std::memcpy(out.data(), &tables, sizeof(SpaBlurTablesGpu));
+    if (!weights.empty()) {
+      std::memcpy(out.data() + sizeof(SpaBlurTablesGpu), weights.data(), weights.size() * sizeof(float));
+    }
+    return out;
+  }
+};
+
+// Normalised Gaussian half-kernel w[0..r] with the legacy shaders' radius
+// (min(ceil(3 sigma), 256)), float exp-ratio recurrence and truncated-sum normalisation.
+uint32_t spaAppendGaussianWeights(std::vector<float> &weights, float sigma, uint32_t &radiusOut) {
+  const uint32_t offset = static_cast<uint32_t>(weights.size());
+  if (sigma <= 1.0e-4f) {
+    radiusOut = 0u;
+    weights.push_back(1.0f);
+    return offset;
+  }
+  const int radius = std::min(static_cast<int>(std::ceil(3.0f * sigma)), 256);
+  const float invSigma2 = 1.0f / std::max(sigma * sigma, 1.0e-8f);
+  float weight = std::exp(-0.5f * invSigma2);
+  float ratio = std::exp(-1.5f * invSigma2);
+  const float ratioStep = std::exp(-invSigma2);
+  std::vector<float> raw(static_cast<size_t>(radius) + 1u, 1.0f);
+  float weightSum = 1.0f;
+  for (int o = 1; o <= radius; ++o) {
+    raw[static_cast<size_t>(o)] = weight;
+    weightSum += 2.0f * weight;
+    weight *= ratio;
+    ratio *= ratioStep;
+  }
+  const float norm = std::max(weightSum, 1.0e-8f);
+  for (float w : raw) {
+    weights.push_back(w / norm);
+  }
+  radiusOut = static_cast<uint32_t>(radius);
+  return offset;
+}
+
+struct SpaBlurComponent {
+  float sigma = 0.0f;
+  float cw[3] = {0.0f, 0.0f, 0.0f};
+};
+
+// Fills one table entry; components are sorted by radius, largest first (the X kernel needs it).
+void spaFillBlurEntry(SpaBlurPlan &plan, SpaBlurEntryGpu &entry, std::vector<SpaBlurComponent> components) {
+  std::vector<std::pair<uint32_t, uint32_t>> offsets(components.size());   // (offset, radius)
+  for (size_t i = 0; i < components.size(); ++i) {
+    offsets[i].first = spaAppendGaussianWeights(plan.weights, components[i].sigma, offsets[i].second);
+  }
+  std::vector<size_t> order(components.size());
+  for (size_t i = 0; i < order.size(); ++i) {
+    order[i] = i;
+  }
+  // Ascending by radius (stable, keeps the given order for ties), then reversed.
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return offsets[a].second < offsets[b].second;
+  });
+  std::reverse(order.begin(), order.end());
+  entry.count = static_cast<uint32_t>(order.size());
+  entry.rmax = 0u;
+  for (size_t k = 0; k < order.size(); ++k) {
+    const size_t i = order[k];
+    entry.wOff[k] = offsets[i].first;
+    entry.rad[k] = offsets[i].second;
+    entry.cw[k][0] = components[i].cw[0];
+    entry.cw[k][1] = components[i].cw[1];
+    entry.cw[k][2] = components[i].cw[2];
+    entry.cw[k][3] = 0.0f;
+    entry.rmax = std::max(entry.rmax, offsets[i].second);
+  }
+}
+
+// Camera/print diffusion: components at s=1 on the full-resolution grid in chunks of
+// chunkSize planes, components at s=2/4/8 on the box pyramid with one weighted sum per level,
+// bilinear-added in the last full-resolution Y pass (the legacy upsample is linear).
+SpaBlurPlan buildSpaDiffusionPlan(
+  const std::vector<VulkanDiffusionComponent> &components,
+  const std::string &downsampleMode,
+  uint32_t chunkSize,
+  uint32_t width,
+  uint32_t height,
+  uint32_t tileOriginX,
+  uint32_t tileOriginY,
+  uint32_t fullWidth,
+  uint32_t fullHeight,
+  bool writeLog
+) {
+  SpaBlurPlan plan;
+  chunkSize = std::clamp(chunkSize, 1u, kSpaBlurMaxComponents);
+  std::vector<SpaBlurComponent> fullRes;
+  std::array<std::vector<SpaBlurComponent>, 3> levels;
+  for (const VulkanDiffusionComponent &component : components) {
+    const uint32_t scale = diffusionDownsampleScaleForSigma(downsampleMode, component.sigmaPx);
+    SpaBlurComponent c;
+    c.cw[0] = component.weightR;
+    c.cw[1] = component.weightG;
+    c.cw[2] = component.weightB;
+    if (scale <= 1u) {
+      c.sigma = std::max(component.sigmaPx, 1.0e-6f);
+      fullRes.push_back(c);
+    } else {
+      c.sigma = std::max(component.sigmaPx / static_cast<float>(scale), 1.0e-6f);
+      levels[scale == 2u ? 0u : (scale == 4u ? 1u : 2u)].push_back(c);
+    }
+  }
+  uint32_t entryCount = 0u;
+  auto nextEntry = [&]() -> SpaBlurEntryGpu * {
+    return entryCount < kSpaBlurMaxEntries ? &plan.tables.entries[entryCount++] : nullptr;
+  };
+  uint64_t levelPixels = 0u;
+  bool anyLevel = false;
+  for (uint32_t slot = 0u; slot < 3u; ++slot) {
+    if (levels[slot].empty()) {
+      continue;
+    }
+    const uint32_t scale = 2u << slot;
+    const uint32_t levelWidth = alignedReducedDimension(width, tileOriginX, fullWidth, scale);
+    const uint32_t levelHeight = alignedReducedDimension(height, tileOriginY, fullHeight, scale);
+    plan.tables.levels[slot][0] = 1u;
+    plan.tables.levels[slot][1] = static_cast<uint32_t>(levelPixels);
+    plan.tables.levels[slot][2] = levelWidth;
+    plan.tables.levels[slot][3] = levelHeight;
+    plan.tables.header[1] |= 1u << slot;
+    levelPixels += static_cast<uint64_t>(levelWidth) * levelHeight;
+    anyLevel = true;
+  }
+  plan.levelFloats = levelPixels * 3u;
+  if (anyLevel) {
+    SpaBlurPlan::Step step;
+    step.op = kSpaDiffusionOpPyramid;
+    step.width = alignedReducedDimension(width, tileOriginX, fullWidth, 8u);
+    step.height = alignedReducedDimension(height, tileOriginY, fullHeight, 8u);
+    plan.steps.push_back(step);
+  }
+  for (uint32_t slot = 0u; slot < 3u; ++slot) {
+    const std::vector<SpaBlurComponent> &list = levels[slot];
+    const uint32_t levelWidth = plan.tables.levels[slot][2];
+    const uint32_t levelHeight = plan.tables.levels[slot][3];
+    for (size_t first = 0; first < list.size(); first += kSpaBlurMaxComponents) {
+      SpaBlurEntryGpu *entry = nextEntry();
+      if (!entry) {
+        return plan;
+      }
+      const size_t count = std::min<size_t>(kSpaBlurMaxComponents, list.size() - first);
+      spaFillBlurEntry(plan, *entry, std::vector<SpaBlurComponent>(list.begin() + first, list.begin() + first + count));
+      entry->srcOffset = plan.tables.levels[slot][1];
+      entry->dstOffset = plan.tables.levels[slot][1];
+      entry->width = levelWidth;
+      entry->height = levelHeight;
+      entry->scale = 2u << slot;
+      entry->flags = first > 0u ? kSpaBlurFlagAccumulate : 0u;
+      const uint32_t index = static_cast<uint32_t>(entry - plan.tables.entries);
+      plan.steps.push_back({kSpaDiffusionOpBlurX, index, false, levelWidth, levelHeight});
+      plan.steps.push_back({kSpaDiffusionOpBlurY, index, false, levelWidth, levelHeight});
+      plan.planeFloats = std::max<uint64_t>(plan.planeFloats, static_cast<uint64_t>(count) * levelWidth * levelHeight * 3u);
+    }
+  }
+  const size_t chunkCount = fullRes.empty() ? 1u : (fullRes.size() + chunkSize - 1u) / chunkSize;
+  for (size_t chunk = 0; chunk < chunkCount; ++chunk) {
+    SpaBlurEntryGpu *entry = nextEntry();
+    if (!entry) {
+      return plan;
+    }
+    const size_t first = chunk * chunkSize;
+    const size_t count = fullRes.empty() ? 0u : std::min<size_t>(chunkSize, fullRes.size() - first);
+    if (count > 0u) {
+      spaFillBlurEntry(plan, *entry, std::vector<SpaBlurComponent>(fullRes.begin() + first, fullRes.begin() + first + count));
+    }
+    entry->width = width;
+    entry->height = height;
+    entry->scale = 1u;
+    entry->flags = kSpaBlurFlagSourceFull | kSpaBlurFlagToDestination |
+      (chunk > 0u ? kSpaBlurFlagAccumulate : 0u) |
+      (chunk + 1u == chunkCount ? (kSpaBlurFlagFinal | (writeLog ? kSpaBlurFlagLog : 0u)) : 0u);
+    const uint32_t index = static_cast<uint32_t>(entry - plan.tables.entries);
+    if (count > 0u) {
+      plan.steps.push_back({kSpaDiffusionOpBlurX, index, true, width, height});
+    }
+    plan.steps.push_back({kSpaDiffusionOpBlurY, index, true, width, height});
+    plan.planeFloats = std::max<uint64_t>(plan.planeFloats, static_cast<uint64_t>(count) * width * height * 3u);
+    plan.planeCount = std::max<uint32_t>(plan.planeCount, static_cast<uint32_t>(count));
+  }
+  plan.valid = true;
+  return plan;
+}
+
+// DIR: base sigma (and the three tail sigmas) in one entry; coefficient in cw[k][0].
+SpaBlurPlan buildSpaDirPlan(const std::array<float, kDirFloatCount> &dirFloats, bool tail, uint32_t width, uint32_t height) {
+  SpaBlurPlan plan;
+  const float tailWeight = std::clamp(dirFloats[16], 0.0f, 1.0f);
+  constexpr float kTailAmplitude[3] = {0.1633f, 0.6496f, 0.1870f};
+  std::vector<SpaBlurComponent> components;   // legacy accumulation order: base, tail 0, 1, 2
+  SpaBlurComponent base;
+  base.sigma = std::max(dirFloats[12], 0.0f);
+  base.cw[0] = tail ? (1.0f - tailWeight) : 1.0f;
+  components.push_back(base);
+  if (tail) {
+    for (uint32_t k = 0u; k < 3u; ++k) {
+      SpaBlurComponent c;
+      c.sigma = std::max(dirFloats[13u + k], 0.0f);
+      c.cw[0] = tailWeight * kTailAmplitude[k];
+      components.push_back(c);
+    }
+  }
+  SpaBlurEntryGpu &entry = plan.tables.entries[0];
+  spaFillBlurEntry(plan, entry, components);
+  entry.width = width;
+  entry.height = height;
+  entry.flags = kSpaBlurFlagSourceFull | kSpaBlurFlagToDestination | kSpaBlurFlagFinal;
+  plan.steps.push_back({kSpaDirOpBlurX, 0u, true, width, height});
+  plan.steps.push_back({kSpaDirOpBlurYRedevelop, 0u, true, width, height});
+  plan.planeFloats = static_cast<uint64_t>(entry.count) * width * height * 3u;
+  plan.planeCount = entry.count;
+  plan.valid = entry.count <= kSpaDirMaxComponents;
+  return plan;
+}
+// SPA-EXT end
+
 std::array<float, 3> scanIlluminantToOutputRgb(
   const ProfileCurveSet *paperCurves,
   const RenderParams &params
@@ -2789,6 +3153,14 @@ struct VulkanRenderer::Impl {
     ScratchBuffer frameFloats;
     ScratchBuffer frameInts;
     ScratchBuffer filteredEnlargerResponse;
+    // SPA-EXT begin: diffusion / DIR fast blur buffers (planes are shared by both effects)
+    ScratchBuffer spaBlurPlanes;
+    ScratchBuffer spaDiffusionPyramid;
+    ScratchBuffer spaDiffusionLevelSums;
+    ScratchBuffer spaCameraDiffusionTables;
+    ScratchBuffer spaPrintDiffusionTables;
+    ScratchBuffer spaDirTables;
+    // SPA-EXT end
     VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
     VkDescriptorSet exposureDescriptorSet = VK_NULL_HANDLE;
     VkDescriptorSet developDescriptorSet = VK_NULL_HANDLE;
@@ -3391,6 +3763,14 @@ uint64_t VulkanRenderer::Impl::transientAllocationBytes() const {
   add(coreFrame.grainLayerB);
   add(coreFrame.frameFloats);
   add(coreFrame.frameInts);
+  // SPA-EXT begin: diffusion / DIR fast blur buffers
+  add(coreFrame.spaBlurPlanes);
+  add(coreFrame.spaDiffusionPyramid);
+  add(coreFrame.spaDiffusionLevelSums);
+  add(coreFrame.spaCameraDiffusionTables);
+  add(coreFrame.spaPrintDiffusionTables);
+  add(coreFrame.spaDirTables);
+  // SPA-EXT end
   return bytes;
 }
 
@@ -4731,6 +5111,14 @@ void VulkanRenderer::Impl::destroyCoreFrameResources() {
     coreFrame.formatDescriptorPool = VK_NULL_HANDLE;
     coreFrame.destinationFormatDescriptorSet = VK_NULL_HANDLE;
   }
+  // SPA-EXT begin: diffusion / DIR fast blur buffers
+  destroyScratchBuffer(coreFrame.spaDirTables);
+  destroyScratchBuffer(coreFrame.spaPrintDiffusionTables);
+  destroyScratchBuffer(coreFrame.spaCameraDiffusionTables);
+  destroyScratchBuffer(coreFrame.spaDiffusionLevelSums);
+  destroyScratchBuffer(coreFrame.spaDiffusionPyramid);
+  destroyScratchBuffer(coreFrame.spaBlurPlanes);
+  // SPA-EXT end
   destroyScratchBuffer(coreFrame.grainLayerB);
   destroyScratchBuffer(coreFrame.grainLayerA);
   destroyScratchBuffer(coreFrame.grainMicroB);
@@ -5232,6 +5620,49 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
   const bool halationBoostLocalReductionEnabled =
     halationBoostEnabled && !halationBoostMilestoneEnabled;
   const bool halationPassEnabled = halationBoostEnabled || halationScatterEnabled || halationBounceEnabled;
+  // SPA-EXT begin: diffusion / DIR fast blur plans (SPEKTRAFILM_VULKAN_BLUR_IMPL=legacy: legacy passes)
+  const bool spaBlurFast = !spaDiffusionDirLegacyBlur() && backend && backend->spaBlurFastAvailable;
+  uint32_t spaDiffusionChunk = 4u;
+  {
+    const std::string chunkText = envStringAny({"SPEKTRAFILM_VULKAN_DIFFUSION_CHUNK"}, "");
+    if (!chunkText.empty()) {
+      spaDiffusionChunk = static_cast<uint32_t>(std::clamp(std::atoi(chunkText.c_str()), 1, 8));
+    }
+  }
+  SpaBlurPlan spaCameraDiffusionPlan;
+  SpaBlurPlan spaPrintDiffusionPlan;
+  if (spaBlurFast && cameraDiffusionPath) {
+    spaCameraDiffusionPlan = buildSpaDiffusionPlan(
+      cameraDiffusionComponents, blurDownsample, spaDiffusionChunk,
+      static_cast<uint32_t>(width), static_cast<uint32_t>(height),
+      activeTileContext.enabled ? activeTileContext.tileOriginX : 0u,
+      activeTileContext.enabled ? activeTileContext.tileOriginY : 0u,
+      coordinateWidth, coordinateHeight, !halationPassEnabled
+    );
+  }
+  if (spaBlurFast && printDiffusionPath) {
+    spaPrintDiffusionPlan = buildSpaDiffusionPlan(
+      printDiffusionComponents, blurDownsample, spaDiffusionChunk,
+      static_cast<uint32_t>(width), static_cast<uint32_t>(height),
+      activeTileContext.enabled ? activeTileContext.tileOriginX : 0u,
+      activeTileContext.enabled ? activeTileContext.tileOriginY : 0u,
+      coordinateWidth, coordinateHeight, false
+    );
+  }
+  const bool spaDiffusionFast = spaBlurFast && (cameraDiffusionPath || printDiffusionPath) &&
+    (!cameraDiffusionPath || spaCameraDiffusionPlan.valid) &&
+    (!printDiffusionPath || spaPrintDiffusionPlan.valid);
+  const bool spaDirFast = spaBlurFast && dirPath;
+  const uint64_t spaPlaneFloats = std::max<uint64_t>(
+    spaDiffusionFast ? std::max(spaCameraDiffusionPlan.planeFloats, spaPrintDiffusionPlan.planeFloats) : 0u,
+    spaDirFast && dirBlurPath
+      ? static_cast<uint64_t>(dirTailPath ? 4u : 1u) * static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 3u
+      : 0u
+  );
+  const uint64_t spaLevelFloats = spaDiffusionFast
+    ? std::max(spaCameraDiffusionPlan.levelFloats, spaPrintDiffusionPlan.levelFloats)
+    : 0u;
+  // SPA-EXT end
   const uint32_t halationBoostPassCount = halationBoostEnabled
     ? (halationBoostMilestoneEnabled ? 1u : 3u)
     : 0u;
@@ -5395,6 +5826,18 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
       return false;
     }
   }
+  // SPA-EXT begin: fast blur buffers instead of the legacy diffusion temporaries
+  if (spaPlaneFloats > 0u &&
+      !ensurePrivateScratchBuffer(coreFrame.spaBlurPlanes, static_cast<VkDeviceSize>(spaPlaneFloats * sizeof(float)), "core blur planes")) {
+    return false;
+  }
+  if (spaLevelFloats > 0u &&
+      (!ensurePrivateScratchBuffer(coreFrame.spaDiffusionPyramid, static_cast<VkDeviceSize>(spaLevelFloats * sizeof(float)), "core diffusion pyramid") ||
+       !ensurePrivateScratchBuffer(coreFrame.spaDiffusionLevelSums, static_cast<VkDeviceSize>(spaLevelFloats * sizeof(float)), "core diffusion level sums"))) {
+    return false;
+  }
+  if (!spaDiffusionFast) {
+  // SPA-EXT end
   if ((cameraDiffusionPath || printDiffusionPath) &&
       (!ensurePrivateScratchBuffer(coreFrame.diffusionTemp, diffusionTempByteCount, "core diffusion temp") ||
        !ensurePrivateScratchBuffer(coreFrame.diffusionAccum, pixelStorageByteCount, "core diffusion accumulator"))) {
@@ -5406,6 +5849,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
        !ensurePrivateScratchBuffer(coreFrame.diffusionDownsampleBlur, diffusionDownsampleGroupByteCount, "core diffusion downsample blur"))) {
     return false;
   }
+  // SPA-EXT begin: end of the legacy diffusion temporaries
+  }
+  // SPA-EXT end
   if (cameraDiffusionPath &&
       (!ensurePrivateScratchBuffer(coreFrame.cameraDiffusionRaw, pixelStorageByteCount, "core camera diffusion raw") ||
        (!halationPassEnabled && !ensurePrivateScratchBuffer(coreFrame.halationLogRaw, pixelStorageByteCount, "core diffusion log raw")))) {
@@ -5416,6 +5862,13 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
        !ensurePrivateScratchBuffer(coreFrame.printDiffusionRaw, pixelStorageByteCount, "core print diffusion raw"))) {
     return false;
   }
+  // SPA-EXT begin: the fast DIR passes only need the output (corrections live in the blur planes)
+  if (spaDirFast) {
+    if (!ensurePrivateScratchBuffer(coreFrame.dirDensity, pixelStorageByteCount, "core DIR density")) {
+      return false;
+    }
+  } else
+  // SPA-EXT end
   if (dirPath &&
       (!ensurePrivateScratchBuffer(coreFrame.dirCorrectionA, pixelStorageByteCount, "core DIR correction A") ||
        !ensurePrivateScratchBuffer(coreFrame.dirCorrectionB, pixelStorageByteCount, "core DIR correction B") ||
@@ -5535,7 +5988,32 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
         )) {
       return false;
     }
+    // SPA-EXT begin: fast DIR weight tables (also uploaded without blur: the shader binds them)
+    if (spaDirFast) {
+      const SpaBlurPlan spaDirPlan = dirBlurPath
+        ? buildSpaDirPlan(dirFloats, dirTailPath, static_cast<uint32_t>(width), static_cast<uint32_t>(height))
+        : SpaBlurPlan{};
+      const std::vector<uint8_t> spaDirBytes = spaDirPlan.bytes();
+      if (!uploadScratchBuffer(coreFrame.spaDirTables, spaDirBytes.data(), spaDirBytes.size(), "DIR blur tables")) {
+        return false;
+      }
+    }
+    // SPA-EXT end
   }
+  // SPA-EXT begin: fast diffusion weight tables
+  if (spaDiffusionFast && cameraDiffusionPath) {
+    const std::vector<uint8_t> spaBytes = spaCameraDiffusionPlan.bytes();
+    if (!uploadScratchBuffer(coreFrame.spaCameraDiffusionTables, spaBytes.data(), spaBytes.size(), "camera diffusion blur tables")) {
+      return false;
+    }
+  }
+  if (spaDiffusionFast && printDiffusionPath) {
+    const std::vector<uint8_t> spaBytes = spaPrintDiffusionPlan.bytes();
+    if (!uploadScratchBuffer(coreFrame.spaPrintDiffusionTables, spaBytes.data(), spaBytes.size(), "print diffusion blur tables")) {
+      return false;
+    }
+  }
+  // SPA-EXT end
 
   if (frameParamsEnabled) {
     std::array<float, kCoreFrameFloatCount> frameFloats{};
@@ -5922,6 +6400,23 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
   diffusionDownsampleBlurBufferInfo.range = coreFrame.diffusionDownsampleBlur.buffer != VK_NULL_HANDLE
     ? coreFrame.diffusionDownsampleBlur.capacity
     : coreFrame.diffusionTemp.capacity;
+  // SPA-EXT begin: fast diffusion binds its own buffers in the legacy slots (1 planes, 2 unused,
+  // 4 pyramid, 5 level sums, 6 unused); the legacy temporaries are not allocated then.
+  auto spaWholeBufferInfo = [](const ScratchBuffer &scratch, const ScratchBuffer &fallback) {
+    VkDescriptorBufferInfo info{};
+    info.buffer = scratch.buffer != VK_NULL_HANDLE ? scratch.buffer : fallback.buffer;
+    info.offset = 0;
+    info.range = VK_WHOLE_SIZE;
+    return info;
+  };
+  if (spaDiffusionFast) {
+    diffusionTempBufferInfo = spaWholeBufferInfo(coreFrame.spaBlurPlanes, coreFrame.spaBlurPlanes);
+    diffusionAccumBufferInfo = diffusionTempBufferInfo;
+    diffusionDownsampleSourceBufferInfo = spaWholeBufferInfo(coreFrame.spaDiffusionPyramid, coreFrame.spaBlurPlanes);
+    diffusionDownsampleTempBufferInfo = spaWholeBufferInfo(coreFrame.spaDiffusionLevelSums, coreFrame.spaBlurPlanes);
+    diffusionDownsampleBlurBufferInfo = diffusionDownsampleTempBufferInfo;
+  }
+  // SPA-EXT end
   VkDescriptorBufferInfo cameraDiffusionRawBufferInfo{};
   cameraDiffusionRawBufferInfo.buffer = coreFrame.cameraDiffusionRaw.buffer;
   cameraDiffusionRawBufferInfo.offset = 0;
@@ -5962,6 +6457,14 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
   dirCorrectionCBufferInfo.buffer = coreFrame.dirCorrectionC.buffer;
   dirCorrectionCBufferInfo.offset = 0;
   dirCorrectionCBufferInfo.range = pixelStorageByteCount;
+  // SPA-EXT begin: fast DIR: correction A/B/C are not allocated; their (unused) slots get the blur
+  // planes, or the film density when there are no planes.
+  if (spaDirFast) {
+    dirCorrectionABufferInfo = spaWholeBufferInfo(coreFrame.spaBlurPlanes, coreFrame.filmDensity);
+    dirCorrectionBBufferInfo = dirCorrectionABufferInfo;
+    dirCorrectionCBufferInfo = dirCorrectionABufferInfo;
+  }
+  // SPA-EXT end
   VkDescriptorBufferInfo dirDensityBufferInfo{};
   dirDensityBufferInfo.buffer = coreFrame.dirDensity.buffer;
   dirDensityBufferInfo.offset = 0;
@@ -6369,6 +6872,44 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     writeHalationSet(coreFrame.halationDescriptorSets[9], bounceSourceBufferInfo, halationRawCBufferInfo, halationRawABufferInfo, halationLogRawBufferInfo);
   }
   vkUpdateDescriptorSets(device, writeCount, writes.data(), 0, nullptr);
+  // SPA-EXT begin: fast diffusion / DIR extra bindings (own update, after the main one): 7 = weight
+  // tables, 8 = log output (diffusion) or blur planes (DIR); DIR set 6 binding 2 = film density
+  // (no-blur op).
+  {
+    const VkDescriptorBufferInfo spaCameraTablesInfo = spaWholeBufferInfo(coreFrame.spaCameraDiffusionTables, coreFrame.spaCameraDiffusionTables);
+    const VkDescriptorBufferInfo spaPrintTablesInfo = spaWholeBufferInfo(coreFrame.spaPrintDiffusionTables, coreFrame.spaPrintDiffusionTables);
+    const VkDescriptorBufferInfo spaDirTablesInfo = spaWholeBufferInfo(coreFrame.spaDirTables, coreFrame.spaDirTables);
+    std::array<VkWriteDescriptorSet, 12> spaWrites{};
+    uint32_t spaWriteCount = 0u;
+    auto spaWrite = [&](VkDescriptorSet set, uint32_t binding, const VkDescriptorBufferInfo &bufferInfo) {
+      VkWriteDescriptorSet &write = spaWrites[spaWriteCount++];
+      write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      write.dstSet = set;
+      write.dstBinding = binding;
+      write.descriptorCount = 1;
+      write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      write.pBufferInfo = &bufferInfo;
+    };
+    if (spaDiffusionFast && cameraDiffusionPath) {
+      spaWrite(coreFrame.diffusionDescriptorSets[0], 7, spaCameraTablesInfo);
+      spaWrite(coreFrame.diffusionDescriptorSets[0], 8, halationPassEnabled ? diffusionTempBufferInfo : halationLogRawBufferInfo);
+    }
+    if (spaDiffusionFast && printDiffusionPath) {
+      spaWrite(coreFrame.diffusionDescriptorSets[2], 7, spaPrintTablesInfo);
+      spaWrite(coreFrame.diffusionDescriptorSets[2], 8, diffusionTempBufferInfo);
+    }
+    if (spaDirFast) {
+      for (const uint32_t setIndex : {0u, 6u}) {
+        spaWrite(coreFrame.dirDescriptorSets[setIndex], 7, spaDirTablesInfo);
+        spaWrite(coreFrame.dirDescriptorSets[setIndex], 8, dirCorrectionABufferInfo);
+      }
+      spaWrite(coreFrame.dirDescriptorSets[6], 2, filmDensityBufferInfo);
+    }
+    if (spaWriteCount > 0u) {
+      vkUpdateDescriptorSets(device, spaWriteCount, spaWrites.data(), 0, nullptr);
+    }
+  }
+  // SPA-EXT end
   auto updateFormatDescriptorSet = [&](
     VkDescriptorSet descriptorSet,
     const VkDescriptorBufferInfo &sourceInfo,
@@ -6788,6 +7329,38 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     // SPA-EXT end
     insertComputeBarrier();
   };
+  // SPA-EXT begin: diffusion / DIR fast blur steps. Profiler op ids continue the legacy ones:
+  // diffusion 14 pyramid, 15 blur_x, 16 blur_y; DIR 7 blur_x, 8 blur_y_redevelop, 9 direct.
+  auto spaDispatchBlurStep = [&](
+    VkDescriptorSet descriptorSet,
+    bool dir,
+    const char *effect,
+    const SpaBlurPlan::Step &step
+  ) {
+    const VkPipeline pipeline = dir ? backend->spaDirFastPipelines[step.op] : backend->spaDiffusionFastPipelines[step.op];
+    const bool blurX = dir ? step.op == kSpaDirOpBlurX : step.op == kSpaDiffusionOpBlurX;
+    const bool blurY = dir ? step.op == kSpaDirOpBlurYRedevelop : step.op == kSpaDiffusionOpBlurY;
+    const uint32_t width = step.fullRes ? std::max(pushConstants.activeWidth, 1u) : std::max(step.width, 1u);
+    const uint32_t height = step.fullRes ? std::max(pushConstants.activeHeight, 1u) : std::max(step.height, 1u);
+    uint32_t groupsX = (width + kSpaBlurGroup - 1u) / kSpaBlurGroup;
+    uint32_t groupsY = height;
+    if (blurX) {
+      groupsX = (width + kSpaBlurTile - 1u) / kSpaBlurTile;
+    } else if (blurY) {
+      groupsY = (height + kSpaBlurRows - 1u) / kSpaBlurRows;
+    }
+    const uint32_t profileOp = (dir ? 7u : 14u) + step.op;
+    pushConstants._pad0 = profileOp;
+    pushConstants._pad1 = step.entry;
+    pushConstants._pad2 = 0u;
+    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, corePipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
+    vkCmdPushConstants(commandBuffer, corePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstants), &pushConstants);
+    vkCmdDispatch(commandBuffer, groupsX, groupsY, 1);
+    spaProfileMark(effect, profileOp, 'c', static_cast<int64_t>(step.entry), 0, -1, width, height, 1u);
+    insertComputeBarrier();
+  };
+  // SPA-EXT end
   auto dispatchGrain = [&](VkDescriptorSet descriptorSet, uint32_t operation, uint32_t depth) {
     pushConstants._pad0 = operation;
     pushConstants._pad1 = 0u;
@@ -6834,9 +7407,22 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     }
 
     if (cameraDiffusionPath) {
+      // SPA-EXT begin: fast diffusion (raw-to-log fused into its last pass)
+      if (spaDiffusionFast) {
+        for (const SpaBlurPlan::Step &step : spaCameraDiffusionPlan.steps) {
+          spaDispatchBlurStep(coreFrame.diffusionDescriptorSets[0], false, "camera_diffusion", step);
+        }
+      } else {
+      // SPA-EXT end
       dispatchDiffusionSequence(coreFrame.diffusionDescriptorSets[0], cameraDiffusionComponents);
+      // SPA-EXT begin
+      }
+      // SPA-EXT end
       consumeSpatialRadius(cameraDiffusionRadius);
       if (!halationPassEnabled) {
+        // SPA-EXT begin
+        if (!spaDiffusionFast)
+        // SPA-EXT end
         dispatchDiffusion(coreFrame.diffusionDescriptorSets[1], kDiffusionOpRawToLog, 0u);
       }
     }
@@ -6879,6 +7465,16 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
 
   if (dirPath) {
     insertComputeBarrier();
+    // SPA-EXT begin: fast DIR (X from the film density, Y + redevelop; no blur: one direct pass)
+    if (spaDirFast) {
+      if (dirBlurPath) {
+        spaDispatchBlurStep(coreFrame.dirDescriptorSets[0], true, "dir", {kSpaDirOpBlurX, 0u, true, 0u, 0u});
+        spaDispatchBlurStep(coreFrame.dirDescriptorSets[6], true, "dir", {kSpaDirOpBlurYRedevelop, 0u, true, 0u, 0u});
+      } else {
+        spaDispatchBlurStep(coreFrame.dirDescriptorSets[6], true, "dir", {kSpaDirOpDirect, 0u, true, 0u, 0u});
+      }
+    } else {
+    // SPA-EXT end
     dispatchDir(coreFrame.dirDescriptorSets[0], kDirOpCorrectionFromDensity, 0u);
     if (dirBlurPath) {
       dispatchDir(coreFrame.dirDescriptorSets[1], kDirOpBlurX, 0u);
@@ -6892,6 +7488,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
       }
     }
     dispatchDir(coreFrame.dirDescriptorSets[6], kDirOpRedevelop, 0u);
+    // SPA-EXT begin: end of the legacy DIR passes
+    }
+    // SPA-EXT end
     consumeSpatialRadius(dirRadius);
   }
 
@@ -6956,6 +7555,13 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
       // SPA-EXT end
       insertComputeBarrier();
 
+      // SPA-EXT begin: fast diffusion
+      if (spaDiffusionFast) {
+        for (const SpaBlurPlan::Step &step : spaPrintDiffusionPlan.steps) {
+          spaDispatchBlurStep(coreFrame.diffusionDescriptorSets[2], false, "print_diffusion", step);
+        }
+      } else
+      // SPA-EXT end
       dispatchDiffusionSequence(coreFrame.diffusionDescriptorSets[2], printDiffusionComponents);
       consumeSpatialRadius(printDiffusionRadius);
 
