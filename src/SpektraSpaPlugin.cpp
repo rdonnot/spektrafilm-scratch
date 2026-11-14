@@ -134,6 +134,12 @@ struct Instance {
     GLuint fitTex = 0;
     int fitW = 0, fitH = 0;
 
+    struct Window {
+        int n = 0;
+        double total = 0.0, in = 0.0, vk = 0.0, out = 0.0, minTotal = 0.0, maxTotal = 0.0;
+    };
+    Window win;
+    uint32_t lastPassCount = 0;
     uint64_t frames = 0;
     double sumTotal = 0.0, sumVulkan = 0.0, sumIn = 0.0, sumOut = 0.0;
     HGLRC lastCtx = nullptr;
@@ -313,12 +319,26 @@ bool processFrame(Instance *d, _ACTION_GFX_PROCESS *p) {
                 ++d->frames;
                 d->sumTotal += t.totalMs; d->sumVulkan += t.vulkanMs;
                 d->sumIn += t.copyInMs; d->sumOut += t.copyOutMs;
-                if (d->log && (d->frames <= 3 || d->frames % 100 == 0 || t.reallocated)) {
-                    d->log->LogInfo("SpektraFilm: frame %.0f %dx%d: total %.1f ms (in %.1f, meter %.1f, vulkan %.1f [%u passes], out %.1f)%s | avg over %llu: %.1f ms",
+                if (d->log && (d->frames <= 3 || t.reallocated || t.passCount != d->lastPassCount)) {
+                    d->log->LogInfo("SpektraFilm: frame %.0f %dx%d: total %.1f ms (in %.1f, meter %.1f, vulkan %.1f [%u passes], out %.1f)%s",
                                     p->time, w, h, t.totalMs, t.copyInMs, t.meterMs, t.vulkanMs, t.passCount, t.copyOutMs,
-                                    t.reallocated ? " [buffers reallocated]" : "",
-                                    (unsigned long long)d->frames, d->sumTotal / (double)d->frames);
+                                    t.reallocated ? " [buffers reallocated]" : "");
+                    d->win = {};    // a new configuration starts a new window
+                } else {
+                    // Rolling window: one line per 24 frames with the same size and pass count.
+                    Instance::Window &win = d->win;
+                    ++win.n;
+                    win.total += t.totalMs; win.in += t.copyInMs; win.vk += t.vulkanMs; win.out += t.copyOutMs;
+                    win.minTotal = win.n == 1 ? t.totalMs : std::min(win.minTotal, t.totalMs);
+                    win.maxTotal = std::max(win.maxTotal, t.totalMs);
+                    if (win.n == 24 && d->log) {
+                        d->log->LogInfo("SpektraFilm: %dx%d, %u passes, last 24 frames: avg %.1f ms (in %.2f, vulkan %.1f, out %.2f), min %.1f, max %.1f",
+                                        w, h, t.passCount, win.total / 24.0, win.in / 24.0, win.vk / 24.0, win.out / 24.0,
+                                        win.minTotal, win.maxTotal);
+                        win = {};
+                    }
                 }
+                d->lastPassCount = t.passCount;
                 d->lastError.clear();
             }
         }

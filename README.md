@@ -21,6 +21,23 @@ SCRATCH GL texture --GPU copy--> shared Vulkan buffer --> spektrafilm Vulkan pas
 The GL and Vulkan sides share memory (`GL_EXT_memory_object_win32` / `VK_KHR_external_memory_win32`)
 on the same GPU, selected by LUID. No pixel touches the CPU.
 
+## Measured (RTX 5080 Laptop, 2026-11-14)
+
+Inside SCRATCH, same UHD source, the OFX node (`org.spektrafilm.dev`) against this node.
+Times are REST snapshot wall clock per frame, which includes roughly 40 ms of fixed REST and file-write overhead for both.
+
+| UHD | OFX node | SPA node | SPA plugin alone (log) |
+|---|---|---|---|
+| effects off | 95 ms | 46 ms | 6.1 ms (copy-in 0.3, Vulkan 5.1, copy-out 0.7) |
+| all effects (grain production, halation, diffusion, DIR, scanner) | 193 ms | 139 ms | 93 ms (Vulkan 92) |
+
+- HD with all effects takes 20.5 ms in the plugin.
+- At 2048x1156 the two nodes give the same picture: mean colour within 0.05 of 255, mean abs diff 1.8 of 255. The rest is most likely grain, because the OFX node gives each instance a random seed and this node starts at seed 0.
+- The offscreen harness shows the bridge and the CPU path giving bit-identical output.
+- The OFX node also **fails** when its source is smaller than its output, e.g. a 2K clip on a UHD node ("render window does not fit inside the Vulkan source image view"). This node scales the input on the GPU instead.
+
+What remains at UHD with all effects on is GPU work in the film passes, mostly grain and diffusion. That is the next place to optimise.
+
 ## Layout
 
 | Path | What |

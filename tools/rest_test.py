@@ -1,6 +1,6 @@
 """SpektraFilm SPA round trip through the SCRATCH REST API (SCRATCH open, REST on).
 
-  python -I tools/rest_test.py build  [--image FILE] [--width 3840 --height 2160] [--name SpektraSpa_test]
+  python -I tools/rest_test.py build  [--image FILE | --input-shot UUID] [--width 3840 --height 2160] [--name SpektraSpa_test]
   python -I tools/rest_test.py snap   --out FILE [--frame 0] [--set sf_id=value ...] [--size WxH]
   python -I tools/rest_test.py bench  [--frames 24] [--size WxH]      (snapshots of never-rendered frames, log timings)
   python -I tools/rest_test.py controls                               (dump the node's controls)
@@ -20,7 +20,8 @@ SPEKTRA_TYPE = "aa0636a8-01aa-433d-a099-e65c82efd21c"
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE = os.path.join(HERE, ".rest_state.json")
 LOG = r"C:\ProgramData\Assimilator\Settings\logs\Assimilator.log"
-DEFAULT_IMAGE = r"D:\DEV\OFX\spektrafilm\img\test\portrait_leaves_32bit_linear_prophoto_rgb.tif"
+# Note: SCRATCH cannot read 32-bit float TIFFs (e.g. spektrafilm's portrait_leaves test
+# image): it shows black plus a text line. Snapshots must be .tif (EXR -> HTTP 409).
 
 
 def call(method, path, body=None, level_all=False, timeout=60):
@@ -51,8 +52,17 @@ def build(a):
     size = {"size": {"width": a.width, "height": a.height}}
     span = {"handles": {"frame_in": 0, "frame_out": 999}}
 
-    src = call("POST", "/shot/new", {"file": a.image})
-    print(f"source {src.get('uuid')}  {a.image}")
+    if a.input_shot:
+        src = {"uuid": a.input_shot}                     # an existing shot (wiring copies it)
+        print(f"source shot {a.input_shot}")
+    elif a.image:
+        src = call("POST", "/shot/new", {"file": a.image})
+        print(f"source {src.get('uuid')}  {a.image}")
+    else:
+        # Black generator at the output size: enough for timing, no media needed.
+        src = call("POST", "/shot/new", {"type_uuid": BLACK_TYPE})
+        call("PUT", f"/shot/{src['uuid']}", {**size, **span, "name": "spektra_test_src"})
+        print(f"source = Black generator {src['uuid']} (timing only; use --input-shot for a picture)")
     black = call("POST", "/shot/new", {"type_uuid": BLACK_TYPE})
     call("PATCH", f"/shot/{black['uuid']}", {"create_copy": False, "construct_uuid": cid, "slot_idx": 0, "version_idx": 0})
     call("PUT", f"/shot/{black['uuid']}", {**size, **span, "name": "spektra_test"})
@@ -130,10 +140,10 @@ def log_lines(n, since=None):
 def bench(a):
     st = load_state()
     set_size(st, a.size)
-    base = int(time.time()) % 500 + 200          # frames never rendered before (snapshot cache)
+    base = a.start if a.start is not None else int(time.time()) % 150 + 20   # pick frames not rendered with these settings (snapshot cache)
     times = []
     for i in range(a.frames):
-        out = os.path.join(os.environ.get("TEMP", "."), f"spektra_bench_{i % 2}.exr")
+        out = os.path.join(os.environ.get("TEMP", "."), f"spektra_bench_{i % 2}.tif")
         times.append(snapshot(st, base + i, out))
     times.sort()
     print(f"{a.frames} snapshots at {st['width']}x{st['height']}: median {times[len(times)//2]*1000:.0f} ms, "
@@ -152,12 +162,12 @@ def controls(a):
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    b = sub.add_parser("build"); b.add_argument("--image", default=DEFAULT_IMAGE)
+    b = sub.add_parser("build"); b.add_argument("--image"); b.add_argument("--input-shot")
     b.add_argument("--width", type=int, default=3840); b.add_argument("--height", type=int, default=2160)
     b.add_argument("--name", default="SpektraSpa_test")
     s = sub.add_parser("snap"); s.add_argument("--out", required=True); s.add_argument("--frame", type=int, default=0)
     s.add_argument("--set", nargs="*", default=[]); s.add_argument("--size")
-    be = sub.add_parser("bench"); be.add_argument("--frames", type=int, default=24); be.add_argument("--size")
+    be = sub.add_parser("bench"); be.add_argument("--frames", type=int, default=24); be.add_argument("--size"); be.add_argument("--start", type=int)
     sub.add_parser("controls")
     lg = sub.add_parser("log"); lg.add_argument("--lines", type=int, default=40)
     a = ap.parse_args()

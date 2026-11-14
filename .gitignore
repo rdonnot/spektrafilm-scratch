@@ -4,3 +4,5 @@ build_*/
 .vs/
 tools/.scratch_state.json
 __pycache__/
+tools/.rest_state.json
+tools/.ofx_twin_state.json
