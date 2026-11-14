@@ -458,6 +458,58 @@ struct ProfileResult {
     std::map<std::string, double> groupMs;
 };
 
+// --compare-env NAME=VALUE: CPU-path output of the profile configuration with the current
+// environment vs with NAME=VALUE set (e.g. SPEKTRAFILM_VULKAN_BLUR_IMPL=legacy), RGB diff + PSNR.
+bool compareEnvCase(spektrafilm::VulkanRenderer &cpu, const ProfileConfig &config,
+                    const std::vector<uint16_t> *inputHalf, const std::string &assignment) {
+    const size_t eq = assignment.find('=');
+    if (eq == std::string::npos || eq == 0) {
+        std::fprintf(stderr, "--compare-env expects NAME=VALUE\n");
+        return false;
+    }
+    const std::string name = assignment.substr(0, eq);
+    const std::string value = assignment.substr(eq + 1);
+    const char *previous = std::getenv(name.c_str());
+    const std::string previousValue = previous ? previous : "";
+    const std::vector<uint16_t> half = inputHalf ? *inputHalf : makeSyntheticHalf(config.width, config.height, 7u);
+    Source source = makeSource(config.width, config.height, half);
+    const spektrafilm::RenderParams params = spektratest::makeEffectParams(config.effects);
+    std::vector<float> current, other;
+    bool ok = cpuRender(cpu, source, params, 0.0, current);
+    _putenv_s(name.c_str(), value.c_str());
+    ok = ok && cpuRender(cpu, source, params, 0.0, other);
+    _putenv_s(name.c_str(), previousValue.c_str());
+    destroySource(source);
+    if (!ok) {
+        return false;
+    }
+    const Diff diff = compareRgb(current, other);
+    double squared = 0.0;
+    size_t count = 0;
+    size_t worst = 0;
+    double worstAbs = -1.0;
+    for (size_t i = 0; i < current.size(); ++i) {
+        if ((i & 3u) != 3u && std::isfinite(current[i]) && std::isfinite(other[i])) {
+            const double d = static_cast<double>(current[i]) - static_cast<double>(other[i]);
+            squared += d * d;
+            ++count;
+            if (std::abs(d) > worstAbs) {
+                worstAbs = std::abs(d);
+                worst = i;
+            }
+        }
+    }
+    const double mse = count ? squared / count : 0.0;
+    const size_t worstPixel = worst / 4u;
+    std::printf("\n### Output vs %s (CPU path, %dx%d, %s)\n\nmax abs %.3g (%.3f/255) at (%zu, %zu) value %.5f, "
+                "mean abs %.3g, PSNR %.1f dB, nonfinite %zu\n",
+                assignment.c_str(), config.width, config.height, spektratest::describe(config.effects).c_str(),
+                diff.maxAbs, diff.maxAbs * 255.0, worstPixel % static_cast<size_t>(config.width),
+                worstPixel / static_cast<size_t>(config.width), current.empty() ? 0.0 : current[worst], diff.meanAbs,
+                mse > 0.0 ? 10.0 * std::log10(1.0 / mse) : INFINITY, diff.nonFinite);
+    return true;
+}
+
 ProfileResult profileCase(spektraspa::GlVkBridge &bridge, spektrafilm::VulkanRenderer &cpu, const ProfileConfig &config,
                           const std::vector<uint16_t> *inputHalf) {
     using namespace spektratest;
@@ -634,6 +686,7 @@ int main(int argc, char **argv) {
     std::string inputPath;
     int inputWidth = 0;
     int inputHeight = 0;
+    std::string compareEnv;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--iterations" && i + 1 < argc) {
@@ -674,6 +727,8 @@ int main(int argc, char **argv) {
             profileConfig.allowLong = true;
         } else if (arg == "--top" && i + 1 < argc) {
             profileConfig.top = std::max(0, std::atoi(argv[++i]));
+        } else if (arg == "--compare-env" && i + 1 < argc) {
+            compareEnv = argv[++i];
         } else {
             std::fprintf(stderr,
                          "usage: SpektraBridgeHarness [--iterations N] [--input file.raw --input-size WxH]\n"
@@ -681,7 +736,7 @@ int main(int argc, char **argv) {
                          "       SpektraBridgeHarness --profile [--size WxH] [--effects all|core|halation,...]\n"
                          "                            [--grain off|preview|production|synthesis] [--auto-exposure]\n"
                          "                            [--iterations N] [--warmup N] [--path bridge|cpu] [--top N]\n"
-                         "                            [--allow-long]\n"
+                         "                            [--allow-long] [--compare-env NAME=VALUE]\n"
                          "                            [--input file.raw --input-size WxH]\n"
                          "       SpektraBridgeHarness --profile-suite [--iterations N] [--warmup N] [--top N]\n");
             return 2;
@@ -729,6 +784,10 @@ int main(int argc, char **argv) {
         printProfileHeader(bridge);
         if (profile) {
             profileCase(bridge, cpu, profileConfig, inputHalf.empty() ? nullptr : &inputHalf);
+            if (!compareEnv.empty() &&
+                !compareEnvCase(cpu, profileConfig, inputHalf.empty() ? nullptr : &inputHalf, compareEnv)) {
+                gAllOk = false;
+            }
         }
         if (profileSuite) {
             // UHD + HD: all effects with each grain model; summary of the effect groups at the end.

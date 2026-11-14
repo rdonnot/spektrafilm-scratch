@@ -1,0 +1,555 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+
+// SPA-EXT: restructured camera/print diffusion (same look as SpektraDiffusion.comp).
+// - kOpPyramid: one thread per 8x8 cell emits the box averages at s=2/4/8 (each cell sums its
+//   pixels in the same row-major order as the legacy kOpDownsample, so the levels are bit-exact).
+// - kOpBlurX: all components of one table entry from one shared row strip (clamp-to-edge apron),
+//   CPU-built normalised weight tables, packed rgb fp32 planes out. Register-blocked: each thread
+//   makes 4 adjacent outputs and loads the strip in blocks of 4 offsets (pair sums shared by every
+//   component).
+// - kOpBlurY: register-blocked (kRows rows per thread, input rows and weights in blocks) vertical blur of
+//   every plane of the entry, weighted rgb sum; writes a level sum, or (full resolution) a partial
+//   sum into the destination, or, for the last entry, adds the bilinear level sums and resolves
+//   (optionally log10 out: the legacy raw-to-log pass fused).
+// One pipeline per op (specialisation constant kOp). Alpha is not blurred: the resolve uses raw.a.
+
+layout(constant_id = 0) const uint kOp = 0u;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+const uint kOpPyramid = 0u;
+const uint kOpBlurX = 1u;
+const uint kOpBlurY = 2u;
+
+const uint kGroup = 128u;
+const uint kMaxComponents = 4u;
+const uint kOutputsPerThread = 4u;
+const uint kTile = kGroup * kOutputsPerThread;
+const uint kRadiusCap = 256u;
+const uint kRows = 16u;
+const uint kRowBlock = 4u;
+const uint kApronExtra = 2u * kOutputsPerThread;
+const uint kWeightStride = kRadiusCap + kRows + kRowBlock + 1u;
+const uint kStripLength = kTile + 2u * (kRadiusCap + kApronExtra);
+const uint kStripPadded = kStripLength + (kStripLength >> 5u) + 1u;
+
+const uint kFlagSourceFull = 1u;
+const uint kFlagAccumulate = 2u;
+const uint kFlagFinal = 4u;
+const uint kFlagLog = 8u;
+const uint kFlagToDestination = 16u;
+const uint kFlagNoResolve = 32u;   // final pass writes the sum (DIR pyramid tail)
+
+const float kLog10E = 0.4342944819032518;
+
+layout(std430, binding = 0) readonly buffer SourcePixels {
+  vec4 sourcePixels[];
+};
+
+layout(std430, binding = 1) buffer Planes {
+  float planes[];
+};
+
+layout(std430, binding = 3) buffer DestinationPixels {
+  vec4 destinationPixels[];
+};
+
+layout(std430, binding = 4) buffer Pyramid {
+  float pyramid[];
+};
+
+layout(std430, binding = 5) buffer LevelSums {
+  float levelSums[];
+};
+
+struct BlurEntry {
+  uint count;
+  uint rmax;
+  uint srcOffset;
+  uint width;
+  uint height;
+  uint flags;
+  uint dstOffset;
+  uint scale;
+  uint wOff[8];
+  uint rad[8];
+  vec4 cw[8];
+};
+
+layout(std430, binding = 7) readonly buffer BlurTables {
+  uvec4 header;      // x: unused, y: level mask (bit i = scale 2 << i present)
+  uvec4 levels[3];   // per level slot (scale 2 << i): (present, offset in pixels, width, height)
+  BlurEntry entries[40];
+  float weights[];
+} tables;
+
+layout(std430, binding = 8) buffer LogPixels {
+  vec4 logPixels[];
+};
+
+layout(std430, binding = 27) readonly buffer DiffusionInfo {
+  uint componentCount;
+  float scatterFraction;
+  uint _infoPad0;
+  uint _infoPad1;
+} diffusionInfo;
+
+layout(push_constant) uniform CoreParams {
+  uint width;
+  uint height;
+  float filmExposureEv;
+  float filmGamma;
+  uint exposureCount;
+  int inputColorSpace;
+  int rgbToRawMethod;
+  uint colorSpaceCount;
+  uint transferLutSize;
+  float colorDecodeMin;
+  float colorDecodeMax;
+  uint hanatosWidth;
+  uint hanatosHeight;
+  uint operation;
+  uint entryIndex;
+  uint _pad2;
+  int filmPushPullMode;
+  float filmPushPullStops;
+  uint fullWidth;
+  uint fullHeight;
+  uint tileOriginX;
+  uint tileOriginY;
+  uint activeOriginX;
+  uint activeOriginY;
+  uint activeWidth;
+  uint activeHeight;
+} params;
+
+// Row strip, one array per channel, padded every 32 floats (conflict-free strided reads).
+// Sized by the op (specialisation constant): a pipeline only reserves the shared memory its op
+// uses (the X strip and staging buffer would otherwise cost the other ops occupancy).
+const uint kStripShared = kOp == kOpBlurX ? kStripPadded : 1u;
+const uint kWeightShared = (kOp == kOpBlurX || kOp == kOpBlurY) ? kMaxComponents * kWeightStride : 1u;
+const uint kStageShared = kOp == kOpBlurX ? kTile * 3u : 1u;
+shared float stripR[kStripShared];
+shared float stripG[kStripShared];
+shared float stripB[kStripShared];
+shared float weightShared[kWeightShared];
+shared float stage[kStageShared];
+
+uint stripSlot(uint i) {
+  return i + (i >> 5u);
+}
+
+void storeStrip(uint i, vec3 value) {
+  const uint slot = stripSlot(i);
+  stripR[slot] = value.r;
+  stripG[slot] = value.g;
+  stripB[slot] = value.b;
+}
+
+vec3 loadStrip(uint i) {
+  const uint slot = stripSlot(i);
+  return vec3(stripR[slot], stripG[slot], stripB[slot]);
+}
+
+uint divCeil(uint value, uint divisor) {
+  divisor = max(divisor, 1u);
+  return (value + divisor - 1u) / divisor;
+}
+
+uint fullWidthSafe() {
+  return max(params.fullWidth, max(params.width, 1u));
+}
+
+uint fullHeightSafe() {
+  return max(params.fullHeight, max(params.height, 1u));
+}
+
+uint tileEndX() {
+  return min(params.tileOriginX + params.width, fullWidthSafe());
+}
+
+uint tileEndY() {
+  return min(params.tileOriginY + params.height, fullHeightSafe());
+}
+
+uint downsampleStartX(uint scale) {
+  return params.tileOriginX / max(scale, 1u);
+}
+
+uint downsampleStartY(uint scale) {
+  return params.tileOriginY / max(scale, 1u);
+}
+
+uint downsampleWidth(uint scale) {
+  const uint start = downsampleStartX(scale);
+  const uint end = divCeil(tileEndX(), scale);
+  return max(end > start ? end - start : 0u, 1u);
+}
+
+uint downsampleHeight(uint scale) {
+  const uint start = downsampleStartY(scale);
+  const uint end = divCeil(tileEndY(), scale);
+  return max(end > start ? end - start : 0u, 1u);
+}
+
+uint safeIndex(int index, uint size) {
+  if (size <= 1u) {
+    return 0u;
+  }
+  return uint(clamp(index, 0, int(size) - 1));
+}
+
+vec3 loadRgb3(uint pixel) {
+  const uint base = pixel * 3u;
+  return vec3(planes[base], planes[base + 1u], planes[base + 2u]);
+}
+
+void storeRgb3(uint pixel, vec3 value) {
+  const uint base = pixel * 3u;
+  planes[base] = value.r;
+  planes[base + 1u] = value.g;
+  planes[base + 2u] = value.b;
+}
+
+vec3 loadPyramid(uint pixel) {
+  const uint base = pixel * 3u;
+  return vec3(pyramid[base], pyramid[base + 1u], pyramid[base + 2u]);
+}
+
+void storePyramid(uint pixel, vec3 value) {
+  const uint base = pixel * 3u;
+  pyramid[base] = value.r;
+  pyramid[base + 1u] = value.g;
+  pyramid[base + 2u] = value.b;
+}
+
+vec3 loadLevelSum(uint pixel) {
+  const uint base = pixel * 3u;
+  return vec3(levelSums[base], levelSums[base + 1u], levelSums[base + 2u]);
+}
+
+void storeLevelSum(uint pixel, vec3 value) {
+  const uint base = pixel * 3u;
+  levelSums[base] = value.r;
+  levelSums[base + 1u] = value.g;
+  levelSums[base + 2u] = value.b;
+}
+
+// Source pixel at absolute full-frame coordinates, clamped like the legacy downsample.
+vec3 loadFull(uint fullX, uint fullY) {
+  const uint fx = min(fullX, fullWidthSafe() - 1u);
+  const uint fy = min(fullY, fullHeightSafe() - 1u);
+  const uint sx = safeIndex(int(fx) - int(params.tileOriginX), params.width);
+  const uint sy = safeIndex(int(fy) - int(params.tileOriginY), params.height);
+  return sourcePixels[sy * params.width + sx].rgb;
+}
+
+void emitLevel(uint slot, uint globalX, uint globalY, vec3 value) {
+  const uvec4 level = tables.levels[slot];
+  if (level.x == 0u) {
+    return;
+  }
+  const uint scale = 2u << slot;
+  const int lx = int(globalX) - int(downsampleStartX(scale));
+  const int ly = int(globalY) - int(downsampleStartY(scale));
+  if (lx < 0 || ly < 0 || uint(lx) >= level.z || uint(ly) >= level.w) {
+    return;
+  }
+  storePyramid(level.y + uint(ly) * level.z + uint(lx), value);
+}
+
+void runPyramid() {
+  const uint width8 = downsampleWidth(8u);
+  const uint height8 = downsampleHeight(8u);
+  const uint cellX = gl_GlobalInvocationID.x;
+  const uint cellY = gl_WorkGroupID.y;
+  if (cellX >= width8 || cellY >= height8) {
+    return;
+  }
+  const uint global8X = downsampleStartX(8u) + cellX;
+  const uint global8Y = downsampleStartY(8u) + cellY;
+  const uint baseX = global8X * 8u;
+  const uint baseY = global8Y * 8u;
+  // Row-major accumulation, the same order as the legacy per-cell loop at every scale.
+  vec3 sum8 = vec3(0.0);
+  vec3 sum4[2];
+  vec3 sum2[4];
+  for (uint y = 0u; y < 8u; ++y) {
+    if ((y & 3u) == 0u) {
+      sum4[0] = vec3(0.0);
+      sum4[1] = vec3(0.0);
+    }
+    if ((y & 1u) == 0u) {
+      [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        sum2[i] = vec3(0.0);
+      }
+    }
+    [[unroll]] for (uint x = 0u; x < 8u; ++x) {
+      const vec3 value = loadFull(baseX + x, baseY + y);
+      sum8 += value;
+      sum4[x >> 2u] += value;
+      sum2[x >> 1u] += value;
+    }
+    if ((y & 1u) == 1u) {
+      [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        emitLevel(0u, global8X * 4u + i, global8Y * 4u + (y >> 1u), sum2[i] / 4.0);
+      }
+    }
+    if ((y & 3u) == 3u) {
+      emitLevel(1u, global8X * 2u, global8Y * 2u + (y >> 2u), sum4[0] / 16.0);
+      emitLevel(1u, global8X * 2u + 1u, global8Y * 2u + (y >> 2u), sum4[1] / 16.0);
+    }
+  }
+  emitLevel(2u, global8X, global8Y, sum8 / 64.0);
+}
+
+// Weights of the entry into shared memory, zero-padded to kWeightStride (blocked loops may run
+// past a component's radius).
+void loadWeights(uint entry, uint count) {
+  const uint lid = gl_LocalInvocationID.x;
+  for (uint k = 0u; k < count; ++k) {
+    const uint radius = tables.entries[entry].rad[k];
+    const uint offset = tables.entries[entry].wOff[k];
+    for (uint d = lid; d < kWeightStride; d += kGroup) {
+      weightShared[k * kWeightStride + d] = d <= radius ? tables.weights[offset + d] : 0.0;
+    }
+  }
+}
+
+void runBlurX() {
+  const uint entry = params.entryIndex;
+  const uint flags = tables.entries[entry].flags;
+  const bool sourceFull = (flags & kFlagSourceFull) != 0u;
+  const uint gridWidth = sourceFull ? params.width : tables.entries[entry].width;
+  const uint gridHeight = sourceFull ? params.height : tables.entries[entry].height;
+  const uint count = tables.entries[entry].count;
+  const uint rmax = tables.entries[entry].rmax;
+  const uint srcOffset = tables.entries[entry].srcOffset;
+  const uint lid = gl_LocalInvocationID.x;
+
+  uint row;
+  uint xStart;
+  uint xEnd;
+  if (sourceFull) {
+    const uint activeWidth = params.activeWidth == 0u ? params.width : params.activeWidth;
+    row = params.activeOriginY + gl_WorkGroupID.y;
+    xStart = params.activeOriginX + gl_WorkGroupID.x * kTile;
+    xEnd = min(params.activeOriginX + activeWidth, gridWidth);
+  } else {
+    row = gl_WorkGroupID.y;
+    xStart = gl_WorkGroupID.x * kTile;
+    xEnd = gridWidth;
+  }
+  row = min(row, gridHeight - 1u);
+
+  loadWeights(entry, count);
+  const uint apron = rmax + kApronExtra;
+  const uint stripLength = kTile + 2u * apron;
+  const uint rowBase = row * gridWidth;
+  for (uint i = lid; i < stripLength; i += kGroup) {
+    const uint x = safeIndex(int(xStart) - int(apron) + int(i), gridWidth);
+    if (sourceFull) {
+      storeStrip(i, sourcePixels[rowBase + x].rgb);
+    } else {
+      storeStrip(i, loadPyramid(srcOffset + rowBase + x));
+    }
+  }
+  barrier();
+
+  const uint center = apron + lid * kOutputsPerThread;
+  vec3 acc[kMaxComponents][kOutputsPerThread];
+  [[unroll]] for (uint k = 0u; k < kMaxComponents; ++k) {
+    const float w0 = k < count ? weightShared[k * kWeightStride] : 0.0;
+    [[unroll]] for (uint p = 0u; p < kOutputsPerThread; ++p) {
+      acc[k][p] = w0 * loadStrip(center + p);
+    }
+  }
+  // Components are sorted by radius, largest first: while d <= rad[n - 1], components 0..n-1
+  // are active. Offsets go in blocks of kOutputsPerThread: the 2P-1 left and right samples of a
+  // block serve all P outputs and P offsets; the pair sums serve every active component.
+  int d0 = 1;
+  [[unroll]] for (int n = int(kMaxComponents); n >= 1; --n) {
+    if (n <= int(count)) {
+      const int segmentEnd = int(tables.entries[entry].rad[n - 1]);
+      for (; d0 <= segmentEnd; d0 += int(kOutputsPerThread)) {
+        vec3 left[2u * kOutputsPerThread - 1u];
+        vec3 right[2u * kOutputsPerThread - 1u];
+        [[unroll]] for (uint j = 0u; j < 2u * kOutputsPerThread - 1u; ++j) {
+          left[j] = loadStrip(center - uint(d0) - (kOutputsPerThread - 1u) + j);
+          right[j] = loadStrip(center + uint(d0) + j);
+        }
+        [[unroll]] for (uint q = 0u; q < kOutputsPerThread; ++q) {
+          vec3 pairs[kOutputsPerThread];
+          [[unroll]] for (uint p = 0u; p < kOutputsPerThread; ++p) {
+            pairs[p] = left[p + kOutputsPerThread - 1u - q] + right[p + q];
+          }
+          [[unroll]] for (int k = 0; k < n; ++k) {
+            const float w = weightShared[uint(k) * kWeightStride + uint(d0) + q];
+            [[unroll]] for (uint p = 0u; p < kOutputsPerThread; ++p) {
+              acc[k][p] += w * pairs[p];
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Stage each plane's row run in shared memory, then write it with coalesced stores.
+  const uint planePixels = gridWidth * gridHeight;
+  const uint runFloats = (xEnd > xStart ? min(xEnd - xStart, kTile) : 0u) * 3u;
+  [[unroll]] for (uint k = 0u; k < kMaxComponents; ++k) {
+    if (k < count) {
+      barrier();
+      [[unroll]] for (uint p = 0u; p < kOutputsPerThread; ++p) {
+        const uint slot = (lid * kOutputsPerThread + p) * 3u;
+        stage[slot] = acc[k][p].r;
+        stage[slot + 1u] = acc[k][p].g;
+        stage[slot + 2u] = acc[k][p].b;
+      }
+      barrier();
+      const uint base = (k * planePixels + rowBase + xStart) * 3u;
+      for (uint i = lid; i < runFloats; i += kGroup) {
+        planes[base + i] = stage[i];
+      }
+    }
+  }
+}
+
+vec3 sampleLevelSum(uint slot, int x, int y) {
+  const uvec4 level = tables.levels[slot];
+  const uint sx = safeIndex(x, level.z);
+  const uint sy = safeIndex(y, level.w);
+  return loadLevelSum(level.y + sy * level.z + sx);
+}
+
+void runBlurY() {
+  const uint entry = params.entryIndex;
+  const uint flags = tables.entries[entry].flags;
+  const bool toDestination = (flags & kFlagToDestination) != 0u;
+  const uint gridWidth = toDestination ? params.width : tables.entries[entry].width;
+  const uint gridHeight = toDestination ? params.height : tables.entries[entry].height;
+  const uint count = tables.entries[entry].count;
+
+  loadWeights(entry, count);
+  barrier();
+
+  uint x;
+  uint y0;
+  uint yEnd;
+  if (toDestination) {
+    const uint activeWidth = params.activeWidth == 0u ? params.width : params.activeWidth;
+    const uint activeHeight = params.activeHeight == 0u ? params.height : params.activeHeight;
+    if (gl_GlobalInvocationID.x >= activeWidth) {
+      return;
+    }
+    x = params.activeOriginX + gl_GlobalInvocationID.x;
+    y0 = params.activeOriginY + gl_WorkGroupID.y * kRows;
+    yEnd = min(params.activeOriginY + activeHeight, gridHeight);
+  } else {
+    x = gl_GlobalInvocationID.x;
+    y0 = gl_WorkGroupID.y * kRows;
+    yEnd = gridHeight;
+  }
+  if (x >= gridWidth || y0 >= yEnd) {
+    return;
+  }
+
+  vec3 total[kRows];
+  [[unroll]] for (uint i = 0u; i < kRows; ++i) {
+    total[i] = vec3(0.0);
+  }
+  const uint planePixels = gridWidth * gridHeight;
+  for (uint k = 0u; k < count; ++k) {
+    const int radius = int(tables.entries[entry].rad[k]);
+    const vec3 componentWeight = tables.entries[entry].cw[k].rgb;
+    const uint planeBase = k * planePixels + x;
+    const uint weightBase = k * kWeightStride;
+    vec3 acc[kRows];
+    [[unroll]] for (uint i = 0u; i < kRows; ++i) {
+      acc[i] = vec3(0.0);
+    }
+    // Input rows in blocks of kRowBlock: output i gets w[|j - i|] * v[j]; the
+    // kRowBlock + kRows - 1 weights of a block serve all its products.
+    for (int jb = -radius; jb < int(kRows) + radius; jb += int(kRowBlock)) {
+      vec3 values[kRowBlock];
+      [[unroll]] for (uint q = 0u; q < kRowBlock; ++q) {
+        values[q] = loadRgb3(planeBase + safeIndex(int(y0) + jb + int(q), gridHeight) * gridWidth);
+      }
+      float blockWeights[kRowBlock + kRows - 1u];
+      [[unroll]] for (uint m = 0u; m < kRowBlock + kRows - 1u; ++m) {
+        blockWeights[m] = weightShared[weightBase + uint(abs(jb - int(kRows) + 1 + int(m)))];
+      }
+      [[unroll]] for (uint q = 0u; q < kRowBlock; ++q) {
+        [[unroll]] for (uint i = 0u; i < kRows; ++i) {
+          acc[i] += blockWeights[q + kRows - 1u - i] * values[q];
+        }
+      }
+    }
+    [[unroll]] for (uint i = 0u; i < kRows; ++i) {
+      total[i] += componentWeight * acc[i];
+    }
+  }
+
+  const bool accumulate = (flags & kFlagAccumulate) != 0u;
+  const bool finalPass = (flags & kFlagFinal) != 0u;
+  const bool writeLog = (flags & kFlagLog) != 0u;
+  const float scatter = clamp(diffusionInfo.scatterFraction, 0.0, 0.99);
+  const uint dstOffset = tables.entries[entry].dstOffset;
+  [[unroll]] for (uint i = 0u; i < kRows; ++i) {
+    const uint y = y0 + i;
+    if (y < yEnd) {
+      const uint index = y * gridWidth + x;
+      vec3 value = total[i];
+      if (!toDestination) {
+        if (accumulate) {
+          value = loadLevelSum(dstOffset + index) + value;
+        }
+        storeLevelSum(dstOffset + index, value);
+      } else {
+        if (accumulate) {
+          value = destinationPixels[index].rgb + value;
+        }
+        if (!finalPass) {
+          destinationPixels[index] = vec4(value, 0.0);
+        } else {
+          const vec2 absolutePos = vec2(float(x + params.tileOriginX), float(y + params.tileOriginY));
+          [[unroll]] for (uint slot = 0u; slot < 3u; ++slot) {
+            if (tables.levels[slot].x != 0u) {
+              const uint scale = 2u << slot;
+              const vec2 reducedPos = (absolutePos + vec2(0.5)) / float(scale) - vec2(0.5);
+              const ivec2 baseGlobal = ivec2(floor(reducedPos));
+              const ivec2 base = baseGlobal - ivec2(int(downsampleStartX(scale)), int(downsampleStartY(scale)));
+              const vec2 t = clamp(reducedPos - vec2(baseGlobal), vec2(0.0), vec2(1.0));
+              const vec3 s00 = sampleLevelSum(slot, base.x, base.y);
+              const vec3 s10 = sampleLevelSum(slot, base.x + 1, base.y);
+              const vec3 s01 = sampleLevelSum(slot, base.x, base.y + 1);
+              const vec3 s11 = sampleLevelSum(slot, base.x + 1, base.y + 1);
+              value += mix(mix(s00, s10, t.x), mix(s01, s11, t.x), t.y);
+            }
+          }
+          if ((flags & kFlagNoResolve) != 0u) {
+            destinationPixels[index] = vec4(value, 0.0);
+            continue;
+          }
+          const vec4 raw = sourcePixels[index];
+          const vec4 resolved = vec4(mix(raw.rgb, value, scatter), raw.a);
+          if (writeLog) {
+            logPixels[index] = vec4(log(max(resolved.rgb, vec3(0.0)) + vec3(1.0e-10)) * kLog10E, resolved.a);
+          } else {
+            destinationPixels[index] = resolved;
+          }
+        }
+      }
+    }
+  }
+}
+
+void main() {
+  if (kOp == kOpPyramid) {
+    runPyramid();
+  } else if (kOp == kOpBlurX) {
+    runBlurX();
+  } else {
+    runBlurY();
+  }
+}
