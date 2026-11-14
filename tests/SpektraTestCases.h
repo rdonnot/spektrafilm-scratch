@@ -452,7 +452,8 @@ inline const char *groupTitle(const std::string &group) {
 inline std::string describePass(const std::string &name) {
     static const std::map<std::string, std::vector<const char *>> ops = {
         {"halation", {"clear", "blur_x", "blur_y_store", "blur_y_accumulate", "scatter_resolve", "bounce_resolve_log",
-                      "raw_to_log", "boost_max", "boost_reduce_max", "boost_apply"}},
+                      "raw_to_log", "boost_max", "boost_reduce_max", "boost_apply", "fused_scatter",
+                      "fused_bounce_x", "fused_bounce_y", "boost_max_parallel", "boost_info"}},
         {"camera_diffusion", {"clear", "blur_x", "blur_y_accumulate", "resolve", "raw_to_log", "group_blur_x",
                               "group_blur_y_accumulate", "downsample", "downsample_blur_x", "downsample_blur_y",
                               "downsample_upsample_accumulate", "downsample_group_blur_x", "downsample_group_blur_y",
@@ -462,7 +463,7 @@ inline std::string describePass(const std::string &name) {
         {"dir", {"correction_from_density", "blur_x", "blur_y_store", "tail_clear", "tail_blur_x",
                  "tail_blur_y_accumulate", "redevelop"}},
         {"scanner_post", {"glare_generate", "glare_blur_x", "glare_blur_y", "glare_apply", "scanner_blur_x",
-                          "scanner_blur_y", "unsharp_blur_x", "unsharp_blur_y", "finalize"}},
+                          "scanner_blur_y", "unsharp_blur_x", "unsharp_blur_y", "finalize", "fused"}},
         {"grain", {"preview", "production_layers", "layer_blur_x", "layer_blur_y", "micro_source", "micro_blur_x",
                    "micro_blur_y", "resolve_density", "density_blur_x", "density_blur_y", "apply_controls",
                    "synthesis_layers", "synthesis_resolve_density", "copy_density"}},
