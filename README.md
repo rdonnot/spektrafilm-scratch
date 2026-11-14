@@ -47,6 +47,9 @@ What remains at UHD with all effects on is GPU work in the film passes, mostly g
 | `src/SpaParams.*` | SCRATCH controls (pages, layout) and controls -> `spektrafilm::RenderParams` |
 | `core/` | vendored spektrafilm-ofx Vulkan renderer + shaders + generated tables; SPA changes are marked `SPA-EXT`, see `core/UPSTREAM.md` |
 | `tests/BridgeHarness.cpp` | offscreen GL harness: bridge vs CPU path parity and timing, no SCRATCH needed |
+| `tests/BridgeHarness.cpp` `--profile` | per-pass GPU timestamps, tables per pass and effect group (`docs/PROFILE_BASELINE.md`) |
+| `tests/QualityGate.cpp`, `tests/ReferenceDump.cpp`, `core_baseline/` | quality gate: current renderer vs golden references from the frozen original (`docs/QUALITY_GATE.md`) |
+| `tools/make_test_inputs.py` | test inputs for the gate (synthetic chart, portrait) |
 | `tests/ParamsCheck.cpp` | control layout and parameter-mapping checks against a fake SCRATCH control suite |
 | `tools/scratch.py` | stop / install / restart SCRATCH (REST shutdown, then `cmake --install`) |
 | `tools/rest_test.py` | REST round trip: test construct, snapshots, timing bench, log |

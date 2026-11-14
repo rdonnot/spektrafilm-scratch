@@ -483,6 +483,7 @@ ProfileResult profileCase(spektraspa::GlVkBridge &bridge, spektrafilm::VulkanRen
     std::map<std::string, int> passCalls;                  // calls per frame
     std::map<std::string, std::vector<double>> groupMs;
     std::vector<double> frameMs, copyIn, vulkanWall, copyOut, total;
+    uint64_t cachedBytes = 0;
     std::string error;
     std::vector<float> cpuOut;
     const int runs = config.warmup + config.iterations;
@@ -524,6 +525,7 @@ ProfileResult profileCase(spektraspa::GlVkBridge &bridge, spektrafilm::VulkanRen
             groupMs[kv.first].push_back(kv.second);
         }
         frameMs.push_back(d->gpuCommandBufferMs);
+        cachedBytes = d->transientCachedBytes;
         if (config.bridgePath) {
             const spektraspa::BridgeTimings &t = bridge.lastTimings();
             copyIn.push_back(t.copyInMs);
@@ -538,6 +540,10 @@ ProfileResult profileCase(spektraspa::GlVkBridge &bridge, spektrafilm::VulkanRen
     cpu.setGpuProfiling(false);
     destroyTarget(target);
     destroySource(source);
+    // Free this size's buffers before the next configuration: on a GPU shared with SCRATCH
+    // (10.9 of 16 GB in use) leftovers push the next run into WDDM paging (seconds per frame).
+    bridge.releaseTransient();
+    cpu.releaseTransientResources();
     if (frameMs.size() != static_cast<size_t>(config.iterations)) {
         gAllOk = false;
         return out;
@@ -556,6 +562,8 @@ ProfileResult profileCase(spektraspa::GlVkBridge &bridge, spektrafilm::VulkanRen
     } else {
         std::printf(" CPU path submit->fence %.2f ms.\n\n", median(vulkanWall));
     }
+    std::printf("Renderer buffers held (transientCachedBytes): %.0f MB%s.\n\n", cachedBytes / 1048576.0,
+                config.bridgePath ? ", plus the bridge interop (2 exported float buffers, GL textures)" : "");
 
     static const char *kGroupOrder[] = {"core", "print_scan", "halation", "camera_diffusion", "print_diffusion",
                                         "dir", "scanner_post", "grain", "io"};
