@@ -85,6 +85,8 @@ public:
     void setFinishAfterCopyOut(bool enabled);
     // Renderer diagnostics of the last process() call (Vulkan side).
     const spektrafilm::RendererDiagnostics *lastRendererDiagnostics() const;
+    // Per-pass GPU timestamps in the renderer (VulkanRenderer::setGpuProfiling); after init().
+    void setGpuProfiling(bool enabled);
 
 private:
     struct Impl;

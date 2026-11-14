@@ -2957,6 +2957,163 @@ struct VulkanRenderer::Impl {
   bool spaExportSemaphoreHandle(VkSemaphore semaphore, void *&handle);
   void spaDestroyDeviceIo();
   // SPA-EXT end
+  // SPA-EXT begin: per-pass GPU profiler. Vulkan timestamps after every dispatch / copy that
+  // renderCoreBootstrap() records; off (no query pool, no timestamps) unless
+  // SPEKTRAFILM_GPU_PROFILE=1 or VulkanRenderer::setGpuProfiling(true).
+  // Mark i covers the GPU time between timestamp i and i + 1 (dispatch + the barrier before it).
+  struct SpaGpuProfiler {
+    struct Mark {
+      std::string name;
+      uint32_t width = 0;
+      uint32_t height = 0;
+      uint32_t depth = 1;
+      uint64_t bytes = 0;
+    };
+    VkQueryPool pool = VK_NULL_HANDLE;
+    uint32_t capacity = 0;
+    uint32_t count = 0;            // timestamps written into the current command buffer
+    bool active = false;           // recording the current command buffer
+    bool overflow = false;
+    bool probed = false;
+    bool supported = false;
+    uint32_t validBits = 0;
+    double periodNs = 1.0;
+    VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+    std::vector<Mark> marks;       // marks[i] ends at timestamp i + 1
+  };
+  int spaProfileOverride = -1;     // -1: SPEKTRAFILM_GPU_PROFILE (read once), 0: off, 1: on
+  SpaGpuProfiler spaProfiler;
+
+  static bool spaProfileEnvironment() {
+    static const bool enabled = envFlagEnabled("SPEKTRAFILM_GPU_PROFILE");
+    return enabled;
+  }
+  bool spaProfileWanted() const {
+    return spaProfileOverride >= 0 ? spaProfileOverride == 1 : spaProfileEnvironment();
+  }
+  void spaProfileBegin(VkCommandBuffer commandBuffer) {
+    spaProfiler.active = false;
+    spaProfiler.overflow = false;
+    spaProfiler.count = 0;
+    spaProfiler.marks.clear();
+    if (!spaProfileWanted() || device == VK_NULL_HANDLE) {
+      return;
+    }
+    if (!spaProfiler.probed) {
+      spaProfiler.probed = true;
+      uint32_t familyCount = 0;
+      vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &familyCount, nullptr);
+      std::vector<VkQueueFamilyProperties> families(familyCount);
+      vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &familyCount, families.data());
+      spaProfiler.validBits = computeQueueFamily < familyCount ? families[computeQueueFamily].timestampValidBits : 0u;
+      spaProfiler.periodNs = static_cast<double>(physicalDeviceProperties.limits.timestampPeriod);
+      spaProfiler.supported = spaProfiler.validBits > 0u && spaProfiler.periodNs > 0.0;
+    }
+    if (!spaProfiler.supported) {
+      return;
+    }
+    if (spaProfiler.pool == VK_NULL_HANDLE) {
+      VkQueryPoolCreateInfo poolInfo{};
+      poolInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+      poolInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+      poolInfo.queryCount = 1024u;
+      if (vkCreateQueryPool(device, &poolInfo, nullptr, &spaProfiler.pool) != VK_SUCCESS) {
+        spaProfiler.pool = VK_NULL_HANDLE;
+        spaProfiler.supported = false;
+        return;
+      }
+      spaProfiler.capacity = poolInfo.queryCount;
+    }
+    vkCmdResetQueryPool(commandBuffer, spaProfiler.pool, 0u, spaProfiler.capacity);
+    vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, spaProfiler.pool, 0u);
+    spaProfiler.commandBuffer = commandBuffer;
+    spaProfiler.count = 1u;
+    spaProfiler.active = true;
+  }
+  void spaProfileMarkNamed(std::string name, uint32_t width, uint32_t height, uint32_t depth, uint64_t bytes) {
+    if (!spaProfiler.active) {
+      return;
+    }
+    if (spaProfiler.count >= spaProfiler.capacity) {
+      spaProfiler.overflow = true;
+      return;
+    }
+    vkCmdWriteTimestamp(spaProfiler.commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, spaProfiler.pool, spaProfiler.count);
+    ++spaProfiler.count;
+    spaProfiler.marks.push_back(SpaGpuProfiler::Mark{std::move(name), width, height, depth, bytes});
+  }
+  // Label: effect/op<op>[/<tagA><a>][/<tagB><b>]; a tag is left out when its value is < 0.
+  void spaProfileMark(
+    const char *effect, uint32_t op, char tagA, int64_t a, char tagB, int64_t b,
+    uint32_t width, uint32_t height, uint32_t depth
+  ) {
+    if (!spaProfiler.active) {
+      return;
+    }
+    std::string name = std::string(effect) + "/op" + std::to_string(op);
+    if (tagA && a >= 0) {
+      name += '/';
+      name += tagA;
+      name += std::to_string(a);
+    }
+    if (tagB && b >= 0) {
+      name += '/';
+      name += tagB;
+      name += std::to_string(b);
+    }
+    spaProfileMarkNamed(std::move(name), width, height, depth, 0u);
+  }
+  // After the fence: replaces diagnostics.passes (static list, no times) with the measured one.
+  void spaProfileCollect() {
+    if (!spaProfiler.active) {
+      return;
+    }
+    spaProfiler.active = false;
+    if (spaProfiler.count < 2u) {
+      return;
+    }
+    std::vector<uint64_t> stamps(spaProfiler.count, 0u);
+    const VkResult queryResult = vkGetQueryPoolResults(
+      device, spaProfiler.pool, 0u, spaProfiler.count,
+      stamps.size() * sizeof(uint64_t), stamps.data(), sizeof(uint64_t),
+      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT
+    );
+    if (queryResult != VK_SUCCESS) {
+      diagnostics.passTimingMode = "vulkan-timestamps-failed";
+      return;
+    }
+    const uint64_t mask = spaProfiler.validBits >= 64u ? ~0ull : ((1ull << spaProfiler.validBits) - 1ull);
+    auto toMs = [&](uint64_t start, uint64_t end) {
+      const uint64_t ticks = ((end & mask) - (start & mask)) & mask;
+      return static_cast<double>(ticks) * spaProfiler.periodNs * 1.0e-6;
+    };
+    diagnostics.passes.clear();
+    for (size_t index = 0; index < spaProfiler.marks.size(); ++index) {
+      const SpaGpuProfiler::Mark &mark = spaProfiler.marks[index];
+      RendererPassDiagnostics pass{};
+      pass.name = mark.name;
+      pass.gpuMs = toMs(stamps[index], stamps[index + 1u]);
+      pass.width = mark.width;
+      pass.height = mark.height;
+      pass.depth = mark.depth;
+      pass.threadgroupWidth = 32;
+      pass.threadgroupHeight = 8;
+      pass.estimatedBytes = mark.bytes;
+      pass.gpuTimeAvailable = true;
+      diagnostics.passes.push_back(pass);
+    }
+    diagnostics.gpuCommandBufferMs = toMs(stamps.front(), stamps[spaProfiler.count - 1u]);
+    diagnostics.passGpuTimingEnabled = true;
+    diagnostics.passGpuTimingAvailable = true;
+    diagnostics.passTimingMode = spaProfiler.overflow ? "vulkan-timestamps-overflow" : "vulkan-timestamps";
+  }
+  void spaProfileDestroy() {
+    if (spaProfiler.pool != VK_NULL_HANDLE && device != VK_NULL_HANDLE) {
+      vkDestroyQueryPool(device, spaProfiler.pool, nullptr);
+    }
+    spaProfiler = SpaGpuProfiler{};
+  }
+  // SPA-EXT end
   static std::mutex transientRegistryMutex;
   static std::vector<Impl *> transientRegistry;
   static uint64_t transientUseClock;
@@ -3450,6 +3607,9 @@ void VulkanRenderer::Impl::cleanup() {
   if (device != VK_NULL_HANDLE) {
     // SPA-EXT begin: device I/O buffers + semaphores
     spaDestroyDeviceIo();
+    // SPA-EXT end
+    // SPA-EXT begin: GPU profiler query pool
+    spaProfileDestroy();
     // SPA-EXT end
     destroyCoreFrameResources();
     destroyCopyFrameResources();
@@ -6247,6 +6407,10 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     return false;
   }
 
+  // SPA-EXT begin: GPU profiler: reset the query pool, first timestamp
+  spaProfileBegin(commandBuffer);
+  // SPA-EXT end
+
   VkMemoryBarrier hostInputBarrier{};
   hostInputBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
   hostInputBarrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
@@ -6294,6 +6458,7 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     VkBufferCopy deviceSourceRegion{};
     deviceSourceRegion.size = pixelStorageByteCount;
     vkCmdCopyBuffer(commandBuffer, spaInput.buffer, coreFrame.source.buffer, 1, &deviceSourceRegion);
+    spaProfileMarkNamed("io/device_input_copy", static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1u, pixelStorageByteCount);
 
     VkMemoryBarrier deviceSourceBarrier{};
     deviceSourceBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -6317,6 +6482,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     VkBufferCopy sourceUploadRegion{};
     sourceUploadRegion.size = pixelStorageByteCount;
     vkCmdCopyBuffer(commandBuffer, coreFrame.sourceStaging.buffer, coreFrame.source.buffer, 1, &sourceUploadRegion);
+    // SPA-EXT begin: GPU profiler mark
+    spaProfileMarkNamed("io/source_upload", static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1u, pixelStorageByteCount);
+    // SPA-EXT end
 
     VkMemoryBarrier sourceUploadBarrier{};
     sourceUploadBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -6455,6 +6623,14 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, corePipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
     vkCmdPushConstants(commandBuffer, corePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstants), &pushConstants);
     vkCmdDispatch(commandBuffer, activeGroupsX(), activeGroupsY(), 1);
+    // SPA-EXT begin: GPU profiler mark
+    spaProfileMark(
+      "halation", operation,
+      's', operation >= kHalationOpBlurX && operation <= kHalationOpBlurYAccumulate ? static_cast<int64_t>(sigmaMode) : -1,
+      'c', operation == kHalationOpBlurX || operation == kHalationOpBlurYAccumulate ? static_cast<int64_t>(component) : -1,
+      pushConstants.activeWidth, pushConstants.activeHeight, 1u
+    );
+    // SPA-EXT end
     insertComputeBarrier();
   };
   auto dispatchHalation1D = [&](VkDescriptorSet descriptorSet, uint32_t operation, uint32_t value, uint32_t itemCount) {
@@ -6465,6 +6641,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, corePipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
     vkCmdPushConstants(commandBuffer, corePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstants), &pushConstants);
     vkCmdDispatch(commandBuffer, (std::max(itemCount, 1u) + 31u) / 32u, 1u, 1u);
+    // SPA-EXT begin: GPU profiler mark
+    spaProfileMark("halation", operation, 0, -1, 0, -1, std::max(itemCount, 1u), 1u, 1u);
+    // SPA-EXT end
     insertComputeBarrier();
   };
   auto dispatchDiffusion = [&](VkDescriptorSet descriptorSet, uint32_t operation, uint32_t component) {
@@ -6475,6 +6654,13 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, corePipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
     vkCmdPushConstants(commandBuffer, corePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstants), &pushConstants);
     vkCmdDispatch(commandBuffer, activeGroupsX(), activeGroupsY(), 1);
+    // SPA-EXT begin: GPU profiler mark
+    spaProfileMark(
+      descriptorSet == coreFrame.diffusionDescriptorSets[2] ? "print_diffusion" : "camera_diffusion", operation,
+      'c', operation == kDiffusionOpClear || operation == kDiffusionOpResolve || operation == kDiffusionOpRawToLog ? -1 : static_cast<int64_t>(component), 0, -1,
+      pushConstants.activeWidth, pushConstants.activeHeight, 1u
+    );
+    // SPA-EXT end
     insertComputeBarrier();
   };
   auto dispatchDiffusionActiveSized = [&](
@@ -6490,6 +6676,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, corePipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
     vkCmdPushConstants(commandBuffer, corePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstants), &pushConstants);
     vkCmdDispatch(commandBuffer, activeGroupsX(), activeGroupsY(), 1);
+    // SPA-EXT begin: GPU profiler mark
+    spaProfileMark(descriptorSet == coreFrame.diffusionDescriptorSets[2] ? "print_diffusion" : "camera_diffusion", operation, 'c', value1, 0, -1, pushConstants.activeWidth, pushConstants.activeHeight, 1u);
+    // SPA-EXT end
     insertComputeBarrier();
   };
   auto dispatchDiffusionSized = [&](
@@ -6507,6 +6696,13 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, corePipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
     vkCmdPushConstants(commandBuffer, corePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstants), &pushConstants);
     vkCmdDispatch(commandBuffer, (std::max(dispatchWidth, 1u) + 31u) / 32u, (std::max(dispatchHeight, 1u) + 7u) / 8u, 1);
+    // SPA-EXT begin: GPU profiler mark
+    spaProfileMark(
+      descriptorSet == coreFrame.diffusionDescriptorSets[2] ? "print_diffusion" : "camera_diffusion", operation,
+      operation == kDiffusionOpDownsample ? 'x' : 'c', value1, 0, -1,
+      std::max(dispatchWidth, 1u), std::max(dispatchHeight, 1u), 1u
+    );
+    // SPA-EXT end
     insertComputeBarrier();
   };
   auto packDiffusionGroup = [](uint32_t groupCount, uint32_t downsampleScale) {
@@ -6577,6 +6773,13 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, corePipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
     vkCmdPushConstants(commandBuffer, corePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstants), &pushConstants);
     vkCmdDispatch(commandBuffer, activeGroupsX(), activeGroupsY(), 1);
+    // SPA-EXT begin: GPU profiler mark
+    spaProfileMark(
+      "dir", operation,
+      'c', operation == kDirOpTailBlurX || operation == kDirOpTailBlurYAccumulate ? static_cast<int64_t>(component) : -1, 0, -1,
+      pushConstants.activeWidth, pushConstants.activeHeight, 1u
+    );
+    // SPA-EXT end
     insertComputeBarrier();
   };
   auto dispatchGrain = [&](VkDescriptorSet descriptorSet, uint32_t operation, uint32_t depth) {
@@ -6587,6 +6790,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, corePipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
     vkCmdPushConstants(commandBuffer, corePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstants), &pushConstants);
     vkCmdDispatch(commandBuffer, activeGroupsX(), activeGroupsY(), depth);
+    // SPA-EXT begin: GPU profiler mark
+    spaProfileMark("grain", operation, 0, -1, 0, -1, pushConstants.activeWidth, pushConstants.activeHeight, depth);
+    // SPA-EXT end
     insertComputeBarrier();
   };
 
@@ -6598,6 +6804,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, corePipelineLayout, 0, 1, &coreFrame.exposureDescriptorSet, 0, nullptr);
     vkCmdPushConstants(commandBuffer, corePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstants), &pushConstants);
     vkCmdDispatch(commandBuffer, activeGroupsX(), activeGroupsY(), 1);
+    // SPA-EXT begin: GPU profiler mark
+    spaProfileMarkNamed("core/film_exposure", pushConstants.activeWidth, pushConstants.activeHeight, 1u, 0u);
+    // SPA-EXT end
     insertComputeBarrier();
 
     if (halationBoostEnabled) {
@@ -6657,6 +6866,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, corePipelineLayout, 0, 1, &coreFrame.developDescriptorSet, 0, nullptr);
     vkCmdPushConstants(commandBuffer, corePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstants), &pushConstants);
     vkCmdDispatch(commandBuffer, activeGroupsX(), activeGroupsY(), 1);
+    // SPA-EXT begin: GPU profiler mark
+    spaProfileMarkNamed("core/curve_develop", pushConstants.activeWidth, pushConstants.activeHeight, 1u, 0u);
+    // SPA-EXT end
   }
 
   if (dirPath) {
@@ -6721,6 +6933,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, corePipelineLayout, 0, 1, &frameConstantsSet, 0, nullptr);
     vkCmdPushConstants(commandBuffer, corePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstants), &pushConstants);
     vkCmdDispatch(commandBuffer, 1u, 1u, 1u);
+    // SPA-EXT begin: GPU profiler mark
+    spaProfileMark("print_scan", kPrintScanOpFrameConstants, 0, -1, 0, -1, 1u, 1u, 1u);
+    // SPA-EXT end
     insertComputeBarrier();
 
     if (printDiffusionPath) {
@@ -6730,6 +6945,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
       vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, corePipelineLayout, 0, 1, &coreFrame.printDiffusionDescriptorSets[0], 0, nullptr);
       vkCmdPushConstants(commandBuffer, corePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstants), &pushConstants);
       vkCmdDispatch(commandBuffer, activeGroupsX(), activeGroupsY(), 1);
+      // SPA-EXT begin: GPU profiler mark
+      spaProfileMark("print_scan", pushConstants._pad0, 0, -1, 0, -1, pushConstants.activeWidth, pushConstants.activeHeight, 1u);
+      // SPA-EXT end
       insertComputeBarrier();
 
       dispatchDiffusionSequence(coreFrame.diffusionDescriptorSets[2], printDiffusionComponents);
@@ -6748,6 +6966,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     }
     vkCmdPushConstants(commandBuffer, corePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstants), &pushConstants);
     vkCmdDispatch(commandBuffer, activeGroupsX(), activeGroupsY(), 1);
+    // SPA-EXT begin: GPU profiler mark
+    spaProfileMark("print_scan", pushConstants._pad0, 0, -1, 0, -1, pushConstants.activeWidth, pushConstants.activeHeight, 1u);
+    // SPA-EXT end
   }
 
   auto dispatchScannerPost = [&](VkDescriptorSet descriptorSet, uint32_t operation) {
@@ -6758,6 +6979,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, corePipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
     vkCmdPushConstants(commandBuffer, corePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstants), &pushConstants);
     vkCmdDispatch(commandBuffer, activeGroupsX(), activeGroupsY(), 1);
+    // SPA-EXT begin: GPU profiler mark
+    spaProfileMark("scanner_post", operation, 0, -1, 0, -1, pushConstants.activeWidth, pushConstants.activeHeight, 1u);
+    // SPA-EXT end
     insertComputeBarrier();
   };
 
@@ -6807,6 +7031,7 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     VkBufferCopy deviceOutputRegion{};
     deviceOutputRegion.size = pixelStorageByteCount;
     vkCmdCopyBuffer(commandBuffer, coreFrame.destination.buffer, spaOutput.buffer, 1, &deviceOutputRegion);
+    spaProfileMarkNamed("io/device_output_copy", static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1u, pixelStorageByteCount);
 
     VkBufferMemoryBarrier release[2]{};
     for (uint32_t index = 0; index < 2u; ++index) {
@@ -6866,6 +7091,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     );
     vkCmdPushConstants(commandBuffer, copyPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(formatPushConstants), formatPushConstants);
     vkCmdDispatch(commandBuffer, formatGroups, 1, 1);
+    // SPA-EXT begin: GPU profiler mark
+    spaProfileMarkNamed("io/format_convert", static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1u, pixelStorageByteCount + halfByteCount);
+    // SPA-EXT end
 
     VkMemoryBarrier readbackBarrier{};
     readbackBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -6887,6 +7115,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     VkBufferCopy destinationDownloadRegion{};
     destinationDownloadRegion.size = halfByteCount;
     vkCmdCopyBuffer(commandBuffer, coreFrame.destinationHalf.buffer, coreFrame.destinationHalfStaging.buffer, 1, &destinationDownloadRegion);
+    // SPA-EXT begin: GPU profiler mark
+    spaProfileMarkNamed("io/readback_copy", static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1u, halfByteCount);
+    // SPA-EXT end
   } else {
     VkMemoryBarrier readbackBarrier{};
     readbackBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -6914,6 +7145,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
       1,
       &destinationDownloadRegion
     );
+    // SPA-EXT begin: GPU profiler mark
+    spaProfileMarkNamed("io/readback_copy", static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1u, pixelStorageByteCount);
+    // SPA-EXT end
   }
 
   VkMemoryBarrier hostBarrier{};
@@ -7222,6 +7456,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     }
     addComputePass("spektrafilm_scanner_finalize");
   }
+  // SPA-EXT begin: GPU profiler: replace the static pass list with the measured passes
+  spaProfileCollect();
+  // SPA-EXT end
 
   refreshTransientBudgetEntry();
   enforceTransientBudget();
@@ -8391,6 +8628,19 @@ bool VulkanRenderer::deviceIdentity(uint8_t luid8[8], bool &luidValid, std::stri
     name += " [no external memory]";
   }
   return true;
+}
+// SPA-EXT end
+
+// SPA-EXT begin: per-pass GPU profiler switch
+void VulkanRenderer::setGpuProfiling(bool enabled) {
+  if (impl_) {
+    std::lock_guard<std::recursive_mutex> lock(impl_->renderMutex);
+    impl_->spaProfileOverride = enabled ? 1 : 0;
+  }
+}
+
+bool VulkanRenderer::gpuProfiling() const {
+  return impl_ && impl_->spaProfileWanted();
 }
 // SPA-EXT end
 

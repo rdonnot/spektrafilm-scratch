@@ -836,4 +836,10 @@ const spektrafilm::RendererDiagnostics *GlVkBridge::lastRendererDiagnostics() co
     return impl_->renderer ? &impl_->renderer->lastDiagnostics() : nullptr;
 }
 
+void GlVkBridge::setGpuProfiling(bool enabled) {
+    if (impl_->renderer) {
+        impl_->renderer->setGpuProfiling(enabled);
+    }
+}
+
 } // namespace spektraspa

@@ -89,6 +89,16 @@ public:
   bool deviceIdentity(uint8_t luid8[8], bool &luidValid, std::string &name) const;
   // SPA-EXT end
 
+  // SPA-EXT begin: per-pass GPU profiler
+  // Vulkan timestamps after every dispatch/copy of the full-frame render. When on, the next
+  // renders fill lastDiagnostics().passes (name "effect/op<id>[/s<sigma>][/c<component>]", gpuMs)
+  // and gpuCommandBufferMs, passTimingMode "vulkan-timestamps". Off by default; the default comes
+  // from SPEKTRAFILM_GPU_PROFILE=1 (read once per process). Does not change the output. A
+  // renderer recreated after a lost device falls back to the environment default.
+  void setGpuProfiling(bool enabled);
+  bool gpuProfiling() const;
+  // SPA-EXT end
+
 private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

@@ -66,6 +66,56 @@ buffers (OPAQUE_WIN32) for input and output, imports them into GL, and renders w
     (export buffer creation incl. dedicated-allocation detection, handle export,
     `renderDevice()` with the same lost-device recreation as `render()`).
 
+### Per-pass GPU profiler (second patch, 2026-11-14)
+
+Opt-in Vulkan timestamps around every dispatch and copy of `renderCoreBootstrap()`, for the
+optimisation work (tool: `SpektraBridgeHarness --profile`, results: `docs/PROFILE_BASELINE.md`).
+Off by default: no query pool exists and no timestamp is recorded, the only cost is one
+`if (!active)` per dispatch on the CPU. Turned on by `SPEKTRAFILM_GPU_PROFILE=1` (read once per
+process) or `VulkanRenderer::setGpuProfiling(true)`. It does not change the output (the gate
+checks profiled renders against unprofiled ones bit for bit).
+
+`src/SpektraVulkanRenderer.h`
+
+15. In `class VulkanRenderer` (public, after the device I/O block): `setGpuProfiling()`,
+    `gpuProfiling()`.
+
+`src/SpektraVulkanRenderer.cpp`
+
+16. `VulkanRenderer::Impl` members (after the device I/O block): `SpaGpuProfiler` (query pool of
+    1024 timestamps, marks), `spaProfileOverride`, `spaProfileBegin/Mark/MarkNamed/Collect/Destroy`
+    (defined in the class). Support check: the compute queue family's `timestampValidBits` and
+    `limits.timestampPeriod`; results are masked to the valid bits.
+17. `Impl::cleanup()`: `spaProfileDestroy()` after the device I/O cleanup.
+18. `renderCoreBootstrap()`, right after `vkBeginCommandBuffer`: `spaProfileBegin()` (reset pool,
+    first timestamp).
+19. `renderCoreBootstrap()`, one mark after each `vkCmdDispatch` / `vkCmdCopyBuffer`: in the
+    lambdas `dispatchHalation`, `dispatchHalation1D`, `dispatchDiffusion`,
+    `dispatchDiffusionActiveSized`, `dispatchDiffusionSized`, `dispatchDir`, `dispatchGrain`,
+    `dispatchScannerPost`; after the film exposure, curve develop, print-scan frame constants,
+    print raw and final print-scan dispatches; after the staging upload, format convert and
+    readback copies; and (inside the existing device I/O blocks 10 and 11) after the device
+    input/output copies. Timestamps are `BOTTOM_OF_PIPE`, so a mark measures its dispatch plus
+    the barrier in front of it.
+20. `renderCoreBootstrap()`, end (after the static pass list): `spaProfileCollect()` reads the
+    queries and replaces `diagnostics.passes` with the measured passes (`gpuMs`,
+    `gpuTimeAvailable`), sets `gpuCommandBufferMs` (first -> last timestamp),
+    `passGpuTimingEnabled/Available` and `passTimingMode = "vulkan-timestamps"`.
+21. Before `VulkanRenderer::VulkanRenderer()`: `setGpuProfiling()` / `gpuProfiling()`.
+
+Pass names are `effect/op<id>[/s<sigma>][/c<component>|/x<scale>]`: effect is `core`,
+`print_scan`, `halation`, `camera_diffusion`, `print_diffusion` (the diffusion pipeline with
+descriptor set 2), `dir`, `scanner_post`, `grain` or `io`; `op<id>` is the shader operation
+(`k<Effect>Op*` constant, i.e. push constant `_pad0`); `s` the halation sigma mode, `c` the
+component (diffusion component, halation/DIR tail component), `x` the diffusion downsample
+scale. Core passes are `core/film_exposure`, `core/curve_develop`; copies `io/source_upload`,
+`io/device_input_copy`, `io/device_output_copy`, `io/format_convert`, `io/readback_copy`.
+When you add a dispatch, add a mark after it with a stable name, or its time is billed to the
+next pass.
+
+Not profiled: the tiled path's halation-boost milestone (separate command buffer) and
+`renderCopyValidation`.
+
 ### Not touched, on purpose
 
 - The tiled path (`renderTiledBootstrap`) and its halation-boost milestone
