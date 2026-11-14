@@ -8,11 +8,19 @@
 //  - host quirks: a PBO left bound, odd pixel store, foreign FBO bindings must be restored
 //  - timing: HD/UHD x core/full, bridge (glFinish and semaphore sync) vs CPU path
 //
+//  - --profile / --profile-suite: per-pass GPU timestamps (VulkanRenderer::setGpuProfiling),
+//    medians per pass and per effect group, markdown tables (docs/PROFILE_BASELINE.md)
+//
 // Usage: SpektraBridgeHarness [--iterations N] [--input file.raw --input-size WxH]
 //                             [--skip-timing] [--skip-parity]
+//        SpektraBridgeHarness --profile [--size WxH] [--effects all|core|a,b,..] [--grain MODEL]
+//                             [--iterations N] [--warmup N] [--path bridge|cpu] [--top N]
+//        SpektraBridgeHarness --profile-suite [--iterations N] [--warmup N] [--top N]
 // --input: raw little-endian float32 RGBA, rows top to bottom (row 0 first), WxH pixels.
 
 #include "GlVkBridge.h"
+#include "HarnessGl.h"
+#include "SpektraTestCases.h"
 #include "SpektraVulkanRenderer.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -31,197 +39,13 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <string>
 #include <vector>
 
 namespace {
 
-typedef ptrdiff_t GLsizeiptr;
-typedef char GLchar;
-#define GL_RGBA16F 0x881A
-#define GL_RGBA32F 0x8814
-#define GL_HALF_FLOAT 0x140B
-#define GL_COLOR_ATTACHMENT0 0x8CE0
-#define GL_FRAMEBUFFER 0x8D40
-#define GL_READ_FRAMEBUFFER 0x8CA8
-#define GL_DRAW_FRAMEBUFFER 0x8CA9
-#define GL_READ_FRAMEBUFFER_BINDING 0x8CAA
-#define GL_DRAW_FRAMEBUFFER_BINDING 0x8CA6
-#define GL_FRAMEBUFFER_COMPLETE 0x8CD5
-#define GL_PIXEL_PACK_BUFFER 0x88EB
-#define GL_PIXEL_UNPACK_BUFFER 0x88EC
-#define GL_PIXEL_PACK_BUFFER_BINDING 0x88ED
-#define GL_PIXEL_UNPACK_BUFFER_BINDING 0x88EF
-#define GL_DYNAMIC_STORAGE_BIT 0x0100
-#define GL_DEBUG_OUTPUT_SYNCHRONOUS 0x8242
-#define GL_DEBUG_SEVERITY_HIGH 0x9146
-#define GL_DEBUG_SEVERITY_MEDIUM 0x9147
-#define WGL_CONTEXT_MAJOR_VERSION_ARB 0x2091
-#define WGL_CONTEXT_MINOR_VERSION_ARB 0x2092
-#define WGL_CONTEXT_FLAGS_ARB 0x2094
-#define WGL_CONTEXT_PROFILE_MASK_ARB 0x9126
-#define WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB 0x0002
-#define WGL_CONTEXT_DEBUG_BIT_ARB 0x0001
-
-typedef void(APIENTRY *DebugProc)(GLenum, GLenum, GLuint, GLenum, GLsizei, const GLchar *, const void *);
-
-struct HarnessGl {
-    void(APIENTRY *glCreateTextures)(GLenum, GLsizei, GLuint *) = nullptr;
-    void(APIENTRY *glTextureStorage2D)(GLuint, GLsizei, GLenum, GLsizei, GLsizei) = nullptr;
-    void(APIENTRY *glTextureSubImage2D)(GLuint, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *) = nullptr;
-    void(APIENTRY *glGetTextureImage)(GLuint, GLint, GLenum, GLenum, GLsizei, void *) = nullptr;
-    void(APIENTRY *glCreateFramebuffers)(GLsizei, GLuint *) = nullptr;
-    void(APIENTRY *glDeleteFramebuffers)(GLsizei, const GLuint *) = nullptr;
-    void(APIENTRY *glNamedFramebufferTexture)(GLuint, GLenum, GLuint, GLint) = nullptr;
-    GLenum(APIENTRY *glCheckNamedFramebufferStatus)(GLuint, GLenum) = nullptr;
-    void(APIENTRY *glBindFramebuffer)(GLenum, GLuint) = nullptr;
-    void(APIENTRY *glCreateBuffers)(GLsizei, GLuint *) = nullptr;
-    void(APIENTRY *glDeleteBuffers)(GLsizei, const GLuint *) = nullptr;
-    void(APIENTRY *glNamedBufferStorage)(GLuint, GLsizeiptr, const void *, GLbitfield) = nullptr;
-    void(APIENTRY *glBindBuffer)(GLenum, GLuint) = nullptr;
-    void(APIENTRY *glDebugMessageCallback)(DebugProc, const void *) = nullptr;
-    void(APIENTRY *glActiveTexture)(GLenum) = nullptr;
-
-    bool load() {
-#define LOAD(name)                                                                \
-    name = reinterpret_cast<decltype(name)>(wglGetProcAddress(#name));            \
-    if (!name) {                                                                  \
-        std::fprintf(stderr, "missing GL entry point %s\n", #name);               \
-        return false;                                                             \
-    }
-        LOAD(glCreateTextures)
-        LOAD(glTextureStorage2D)
-        LOAD(glTextureSubImage2D)
-        LOAD(glGetTextureImage)
-        LOAD(glCreateFramebuffers)
-        LOAD(glDeleteFramebuffers)
-        LOAD(glNamedFramebufferTexture)
-        LOAD(glCheckNamedFramebufferStatus)
-        LOAD(glBindFramebuffer)
-        LOAD(glCreateBuffers)
-        LOAD(glDeleteBuffers)
-        LOAD(glNamedBufferStorage)
-        LOAD(glBindBuffer)
-        LOAD(glDebugMessageCallback)
-        LOAD(glActiveTexture)
-#undef LOAD
-        return true;
-    }
-};
-
-HarnessGl gGl;
-int gGlErrorsReported = 0;
-
-void APIENTRY debugCallback(GLenum, GLenum, GLuint, GLenum severity, GLsizei, const GLchar *message, const void *) {
-    if ((severity == GL_DEBUG_SEVERITY_HIGH || severity == GL_DEBUG_SEVERITY_MEDIUM) && gGlErrorsReported < 20) {
-        ++gGlErrorsReported;
-        std::fprintf(stderr, "[GL debug] %s\n", message);
-    }
-}
-
-using CreateContextAttribs = HGLRC(WINAPI *)(HDC, HGLRC, const int *);
-CreateContextAttribs gCreateContextAttribs = nullptr;
-const int kContextAttributes[] = {WGL_CONTEXT_MAJOR_VERSION_ARB, 4, WGL_CONTEXT_MINOR_VERSION_ARB, 5,
-                                  WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB,
-                                  WGL_CONTEXT_FLAGS_ARB, WGL_CONTEXT_DEBUG_BIT_ARB, 0};
-
-bool createContext(HWND &window, HDC &dc, HGLRC &context) {
-    WNDCLASSA windowClass{};
-    windowClass.lpfnWndProc = DefWindowProcA;
-    windowClass.hInstance = GetModuleHandleA(nullptr);
-    windowClass.lpszClassName = "SpektraBridgeHarness";
-    RegisterClassA(&windowClass);
-    window = CreateWindowA("SpektraBridgeHarness", "SpektraBridgeHarness", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64,
-                           nullptr, nullptr, windowClass.hInstance, nullptr);
-    if (!window) {
-        return false;
-    }
-    dc = GetDC(window);
-    PIXELFORMATDESCRIPTOR pfd{};
-    pfd.nSize = sizeof(pfd);
-    pfd.nVersion = 1;
-    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
-    pfd.iPixelType = PFD_TYPE_RGBA;
-    pfd.cColorBits = 32;
-    pfd.cDepthBits = 24;
-    const int format = ChoosePixelFormat(dc, &pfd);
-    if (!format || !SetPixelFormat(dc, format, &pfd)) {
-        return false;
-    }
-    HGLRC legacy = wglCreateContext(dc);
-    if (!legacy || !wglMakeCurrent(dc, legacy)) {
-        return false;
-    }
-    gCreateContextAttribs = reinterpret_cast<CreateContextAttribs>(wglGetProcAddress("wglCreateContextAttribsARB"));
-    if (!gCreateContextAttribs) {
-        return false;
-    }
-    context = gCreateContextAttribs(dc, nullptr, kContextAttributes);
-    wglMakeCurrent(nullptr, nullptr);
-    wglDeleteContext(legacy);
-    return context && wglMakeCurrent(dc, context);
-}
-
-uint16_t floatToHalf(float value) {
-    uint32_t bits = 0;
-    std::memcpy(&bits, &value, 4);
-    const uint32_t sign = (bits >> 16) & 0x8000u;
-    const int32_t exponent = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127 + 15;
-    uint32_t mantissa = bits & 0x7FFFFFu;
-    if (((bits >> 23) & 0xFFu) == 0xFFu) {
-        return static_cast<uint16_t>(sign | 0x7C00u | (mantissa ? 0x200u : 0u));
-    }
-    if (exponent >= 31) {
-        return static_cast<uint16_t>(sign | 0x7C00u);
-    }
-    if (exponent <= 0) {
-        if (exponent < -10) {
-            return static_cast<uint16_t>(sign);
-        }
-        mantissa |= 0x800000u;
-        const uint32_t shift = static_cast<uint32_t>(14 - exponent);
-        uint32_t half = mantissa >> shift;
-        const uint32_t remainder = mantissa & ((1u << shift) - 1u);
-        const uint32_t halfway = 1u << (shift - 1u);
-        if (remainder > halfway || (remainder == halfway && (half & 1u))) {
-            ++half;
-        }
-        return static_cast<uint16_t>(sign | half);
-    }
-    uint32_t half = (static_cast<uint32_t>(exponent) << 10) | (mantissa >> 13);
-    const uint32_t remainder = mantissa & 0x1FFFu;
-    if (remainder > 0x1000u || (remainder == 0x1000u && (half & 1u))) {
-        ++half;
-    }
-    return static_cast<uint16_t>(sign | half);
-}
-
-float halfToFloat(uint16_t h) {
-    const uint32_t sign = (h & 0x8000u) << 16;
-    uint32_t exponent = (h >> 10) & 0x1Fu;
-    uint32_t mantissa = h & 0x3FFu;
-    uint32_t bits = 0;
-    if (exponent == 0) {
-        if (mantissa == 0) {
-            bits = sign;
-        } else {
-            exponent = 127 - 15 + 1;
-            while ((mantissa & 0x400u) == 0) {
-                mantissa <<= 1;
-                --exponent;
-            }
-            mantissa &= 0x3FFu;
-            bits = sign | (exponent << 23) | (mantissa << 13);
-        }
-    } else if (exponent == 31) {
-        bits = sign | 0x7F800000u | (mantissa << 13);
-    } else {
-        bits = sign | ((exponent - 15 + 127) << 23) | (mantissa << 13);
-    }
-    float value = 0.0f;
-    std::memcpy(&value, &bits, 4);
-    return value;
-}
+using namespace harnessgl;
 
 // Synthetic plate: smooth gradients, a highlight blob (> 1.0, drives halation/diffusion),
 // fine detail (zone plate + checker), and hashed noise.
@@ -615,10 +439,188 @@ void timingCase(spektraspa::GlVkBridge &bridge, spektrafilm::VulkanRenderer &cpu
     destroySource(source);
 }
 
+// ---- --profile: per-pass GPU timestamps (VulkanRenderer::setGpuProfiling) -----------------
+
+struct ProfileConfig {
+    int width = 3840;
+    int height = 2160;
+    spektratest::EffectSet effects = spektratest::EffectSet::all(spektratest::Grain::Production);
+    int iterations = 10;
+    int warmup = 3;
+    bool bridgePath = true;   // false: CPU-image path VulkanRenderer::render()
+    int top = 0;              // pass rows to print (0 = all)
+    bool allowLong = false;   // run grain synthesis above kSynthesisMaxPixels (TDR risk)
+};
+
+struct ProfileResult {
+    bool ok = false;
+    double frameMs = 0.0;   // median GPU first->last timestamp
+    std::map<std::string, double> groupMs;
+};
+
+ProfileResult profileCase(spektraspa::GlVkBridge &bridge, spektrafilm::VulkanRenderer &cpu, const ProfileConfig &config,
+                          const std::vector<uint16_t> *inputHalf) {
+    using namespace spektratest;
+    ProfileResult out;
+    const int width = config.width;
+    const int height = config.height;
+    if (config.effects.grain == Grain::Synthesis && !config.allowLong &&
+        static_cast<double>(width) * height > kSynthesisMaxPixels) {
+        std::printf("\n### %dx%d, %s: NOT RUN\n\nGrain synthesis costs ~1.6 us/pixel here: one frame would take "
+                    "~%.0f s in a single submit, past the Windows TDR (TdrDelay). Use --allow-long only with a "
+                    "TdrDelay above that.\n",
+                    width, height, describe(config.effects).c_str(), 1.6e-6 * width * height);
+        return out;
+    }
+    const std::vector<uint16_t> half = inputHalf ? *inputHalf : makeSyntheticHalf(width, height, 7u);
+    Source source = makeSource(width, height, half);
+    Target target = makeTarget(width, height);
+    const spektrafilm::RenderParams params = makeEffectParams(config.effects);
+    bridge.setGpuProfiling(true);
+    cpu.setGpuProfiling(true);
+
+    std::map<std::string, std::vector<double>> passMs;     // per-frame sum per pass name
+    std::map<std::string, int> passCalls;                  // calls per frame
+    std::map<std::string, std::vector<double>> groupMs;
+    std::vector<double> frameMs, copyIn, vulkanWall, copyOut, total;
+    std::string error;
+    std::vector<float> cpuOut;
+    const int runs = config.warmup + config.iterations;
+    for (int i = 0; i < runs; ++i) {
+        const double time = i / 24.0;
+        const spektrafilm::RendererDiagnostics *d = nullptr;
+        if (config.bridgePath) {
+            if (!bridge.process(source.texture, width, height, params, time, target.fbo, error)) {
+                std::printf("bridge failed: %s\n", error.c_str());
+                break;
+            }
+            d = bridge.lastRendererDiagnostics();
+        } else {
+            if (!cpuRender(cpu, source, params, time, cpuOut)) {
+                break;
+            }
+            d = &cpu.lastDiagnostics();
+        }
+        if (!d || d->passTimingMode != "vulkan-timestamps") {
+            std::printf("GPU timestamps unavailable (passTimingMode '%s')\n", d ? d->passTimingMode.c_str() : "?");
+            break;
+        }
+        if (i < config.warmup) {
+            continue;
+        }
+        std::map<std::string, double> frame;
+        std::map<std::string, int> calls;
+        std::map<std::string, double> groups;
+        for (const spektrafilm::RendererPassDiagnostics &pass : d->passes) {
+            frame[pass.name] += pass.gpuMs;
+            ++calls[pass.name];
+            groups[passGroup(pass.name)] += pass.gpuMs;
+        }
+        for (const auto &kv : frame) {
+            passMs[kv.first].push_back(kv.second);
+            passCalls[kv.first] = calls[kv.first];
+        }
+        for (const auto &kv : groups) {
+            groupMs[kv.first].push_back(kv.second);
+        }
+        frameMs.push_back(d->gpuCommandBufferMs);
+        if (config.bridgePath) {
+            const spektraspa::BridgeTimings &t = bridge.lastTimings();
+            copyIn.push_back(t.copyInMs);
+            vulkanWall.push_back(t.vulkanMs);
+            copyOut.push_back(t.copyOutMs);
+            total.push_back(t.totalMs);
+        } else {
+            vulkanWall.push_back(d->commandBufferMs);
+        }
+    }
+    bridge.setGpuProfiling(false);
+    cpu.setGpuProfiling(false);
+    destroyTarget(target);
+    destroySource(source);
+    if (frameMs.size() != static_cast<size_t>(config.iterations)) {
+        gAllOk = false;
+        return out;
+    }
+
+    const double frame = median(frameMs);
+    std::printf("\n### %dx%d, %s, %s path\n\n", width, height, describe(config.effects).c_str(),
+                config.bridgePath ? "bridge (renderDevice)" : "CPU-image (render)");
+    std::printf("Median of %d runs after %d warm-up. GPU frame (first -> last timestamp): **%.2f ms** "
+                "(min %.2f, max %.2f).",
+                config.iterations, config.warmup, frame, *std::min_element(frameMs.begin(), frameMs.end()),
+                *std::max_element(frameMs.begin(), frameMs.end()));
+    if (config.bridgePath) {
+        std::printf(" Bridge wall clock: copy-in %.2f, Vulkan submit->fence %.2f, copy-out %.2f, total %.2f ms.\n\n",
+                    median(copyIn), median(vulkanWall), median(copyOut), median(total));
+    } else {
+        std::printf(" CPU path submit->fence %.2f ms.\n\n", median(vulkanWall));
+    }
+
+    static const char *kGroupOrder[] = {"core", "print_scan", "halation", "camera_diffusion", "print_diffusion",
+                                        "dir", "scanner_post", "grain", "io"};
+    std::printf("| Effect group | GPU ms | %% of frame |\n|---|---:|---:|\n");
+    double groupSum = 0.0;
+    for (const char *group : kGroupOrder) {
+        auto it = groupMs.find(group);
+        if (it == groupMs.end()) continue;
+        const double ms = median(it->second);
+        groupSum += ms;
+        out.groupMs[group] = ms;
+        std::printf("| %s | %.2f | %.1f |\n", groupTitle(group), ms, frame > 0 ? 100.0 * ms / frame : 0.0);
+    }
+    std::printf("| (sum of group medians) | %.2f | %.1f |\n\n", groupSum, frame > 0 ? 100.0 * groupSum / frame : 0.0);
+
+    std::vector<std::pair<double, std::string>> ranked;
+    for (const auto &kv : passMs) {
+        ranked.push_back({median(kv.second), kv.first});
+    }
+    std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    const size_t rows = config.top > 0 ? std::min(ranked.size(), static_cast<size_t>(config.top)) : ranked.size();
+    std::printf("| # | Pass | What | calls | GPU ms | %% of frame |\n|---:|---|---|---:|---:|---:|\n");
+    for (size_t i = 0; i < rows; ++i) {
+        const std::string &name = ranked[i].second;
+        std::printf("| %zu | `%s` | %s | %d | %.3f | %.1f |\n", i + 1, name.c_str(), describePass(name).c_str(),
+                    passCalls[name], ranked[i].first, frame > 0 ? 100.0 * ranked[i].first / frame : 0.0);
+    }
+    if (rows < ranked.size()) {
+        double rest = 0.0;
+        for (size_t i = rows; i < ranked.size(); ++i) rest += ranked[i].first;
+        std::printf("| | (%zu more passes) | | | %.3f | %.1f |\n", ranked.size() - rows, rest,
+                    frame > 0 ? 100.0 * rest / frame : 0.0);
+    }
+    out.ok = true;
+    out.frameMs = frame;
+    return out;
+}
+
+void printProfileHeader(spektraspa::GlVkBridge &bridge) {
+    SYSTEM_POWER_STATUS power{};
+    const bool havePower = GetSystemPowerStatus(&power) != 0;
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    std::printf("## GPU profile %04d-%02d-%02d %02d:%02d\n\n", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute);
+    std::printf("- Vulkan device: %s\n", bridge.deviceDescription().c_str());
+    std::printf("- GL driver: %s / %s\n", reinterpret_cast<const char *>(glGetString(GL_RENDERER)),
+                reinterpret_cast<const char *>(glGetString(GL_VERSION)));
+    std::printf("- Power: %s\n",
+                !havePower ? "unknown" : power.ACLineStatus == 1 ? "AC (plugged in)" : power.ACLineStatus == 0 ? "battery" : "unknown");
+    const std::vector<std::string> env = spektratest::spektrafilmEnvironment();
+    std::printf("- SPEKTRAFILM_* environment: %s\n", env.empty() ? "none" : "");
+    for (const std::string &e : env) std::printf("  - `%s`\n", e.c_str());
+    std::printf("- Timing: Vulkan timestamps after every dispatch/copy (BOTTOM_OF_PIPE); a pass = its dispatch + "
+                "the barrier before it. Laptop GPU clocks vary with temperature and power: compare medians "
+                "taken back to back, not across days.\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     int iterations = 10;
+    bool iterationsGiven = false;
+    bool profile = false;
+    bool profileSuite = false;
+    ProfileConfig profileConfig;
     bool skipTiming = false;
     bool skipParity = false;
     std::string inputPath;
@@ -628,6 +630,7 @@ int main(int argc, char **argv) {
         const std::string arg = argv[i];
         if (arg == "--iterations" && i + 1 < argc) {
             iterations = std::max(1, std::atoi(argv[++i]));
+            iterationsGiven = true;
         } else if (arg == "--input" && i + 1 < argc) {
             inputPath = argv[++i];
         } else if (arg == "--input-size" && i + 1 < argc) {
@@ -636,9 +639,43 @@ int main(int argc, char **argv) {
             skipTiming = true;
         } else if (arg == "--skip-parity") {
             skipParity = true;
+        } else if (arg == "--profile") {
+            profile = true;
+        } else if (arg == "--profile-suite") {
+            profileSuite = true;
+        } else if (arg == "--size" && i + 1 < argc) {
+            std::sscanf(argv[++i], "%dx%d", &profileConfig.width, &profileConfig.height);
+        } else if (arg == "--effects" && i + 1 < argc) {
+            if (!spektratest::parseEffects(argv[++i], profileConfig.effects)) {
+                std::fprintf(stderr, "unknown --effects '%s'\n", argv[i]);
+                return 2;
+            }
+        } else if (arg == "--grain" && i + 1 < argc) {
+            if (!spektratest::parseGrain(argv[++i], profileConfig.effects.grain)) {
+                std::fprintf(stderr, "unknown --grain '%s'\n", argv[i]);
+                return 2;
+            }
+        } else if (arg == "--auto-exposure") {
+            profileConfig.effects.autoExposure = true;
+        } else if (arg == "--warmup" && i + 1 < argc) {
+            profileConfig.warmup = std::max(0, std::atoi(argv[++i]));
+        } else if (arg == "--path" && i + 1 < argc) {
+            const std::string path = argv[++i];
+            profileConfig.bridgePath = path != "cpu";
+        } else if (arg == "--allow-long") {
+            profileConfig.allowLong = true;
+        } else if (arg == "--top" && i + 1 < argc) {
+            profileConfig.top = std::max(0, std::atoi(argv[++i]));
         } else {
-            std::fprintf(stderr, "usage: SpektraBridgeHarness [--iterations N] [--input file.raw --input-size WxH] "
-                                 "[--skip-timing] [--skip-parity]\n");
+            std::fprintf(stderr,
+                         "usage: SpektraBridgeHarness [--iterations N] [--input file.raw --input-size WxH]\n"
+                         "                            [--skip-timing] [--skip-parity]\n"
+                         "       SpektraBridgeHarness --profile [--size WxH] [--effects all|core|halation,...]\n"
+                         "                            [--grain off|preview|production|synthesis] [--auto-exposure]\n"
+                         "                            [--iterations N] [--warmup N] [--path bridge|cpu] [--top N]\n"
+                         "                            [--allow-long]\n"
+                         "                            [--input file.raw --input-size WxH]\n"
+                         "       SpektraBridgeHarness --profile-suite [--iterations N] [--warmup N] [--top N]\n");
             return 2;
         }
     }
@@ -665,6 +702,74 @@ int main(int argc, char **argv) {
     if (!cpu.isAvailable()) {
         std::fprintf(stderr, "CPU-path renderer unavailable: %s\n", cpu.lastError().c_str());
         return 1;
+    }
+
+    if (profile || profileSuite) {
+        profileConfig.iterations = iterationsGiven ? iterations : 10;
+        std::vector<uint16_t> inputHalf;
+        if (!inputPath.empty()) {
+            std::vector<float> pixels;
+            if (!spektratest::readFloats(inputPath, static_cast<size_t>(inputWidth) * inputHeight * 4u, pixels)) {
+                std::fprintf(stderr, "could not read %s as %dx%d float RGBA\n", inputPath.c_str(), inputWidth, inputHeight);
+                return 1;
+            }
+            inputHalf.resize(pixels.size());
+            for (size_t i = 0; i < pixels.size(); ++i) inputHalf[i] = floatToHalf(pixels[i]);
+            profileConfig.width = inputWidth;
+            profileConfig.height = inputHeight;
+        }
+        printProfileHeader(bridge);
+        if (profile) {
+            profileCase(bridge, cpu, profileConfig, inputHalf.empty() ? nullptr : &inputHalf);
+        }
+        if (profileSuite) {
+            // UHD + HD: all effects with each grain model; summary of the effect groups at the end.
+            using spektratest::Grain;
+            struct Row {
+                std::string label;
+                ProfileResult result;
+            };
+            std::vector<Row> rows;
+            const int sizes[2][2] = {{3840, 2160}, {1920, 1080}};
+            for (const auto &size : sizes) {
+                for (Grain grain : {Grain::Production, Grain::Synthesis, Grain::Preview}) {
+                    ProfileConfig c = profileConfig;
+                    c.width = size[0];
+                    c.height = size[1];
+                    c.effects = spektratest::EffectSet::all(grain);
+                    char label[96];
+                    std::snprintf(label, sizeof(label), "%dx%d all + %s grain", size[0], size[1],
+                                  spektratest::grainName(grain));
+                    rows.push_back({label, profileCase(bridge, cpu, c, nullptr)});
+                }
+            }
+            static const char *kGroups[] = {"core", "print_scan", "halation", "camera_diffusion", "print_diffusion",
+                                            "dir", "scanner_post", "grain", "io"};
+            std::printf("\n### Summary: GPU ms per effect group (medians)\n\n| Configuration | frame |");
+            for (const char *g : kGroups) std::printf(" %s |", spektratest::groupTitle(g));
+            std::printf("\n|---|---:|");
+            for (size_t g = 0; g < sizeof(kGroups) / sizeof(kGroups[0]); ++g) std::printf("---:|");
+            std::printf("\n");
+            for (const Row &row : rows) {
+                if (!row.result.ok) {
+                    std::printf("| %s | not run |\n", row.label.c_str());
+                    continue;
+                }
+                std::printf("| %s | %.2f |", row.label.c_str(), row.result.frameMs);
+                for (const char *g : kGroups) {
+                    auto it = row.result.groupMs.find(g);
+                    if (it == row.result.groupMs.end()) std::printf(" - |");
+                    else std::printf(" %.2f |", it->second);
+                }
+                std::printf("\n");
+            }
+        }
+        bridge.shutdown();
+        wglMakeCurrent(nullptr, nullptr);
+        wglDeleteContext(context);
+        ReleaseDC(window, dc);
+        DestroyWindow(window);
+        return gAllOk ? 0 : 1;
     }
 
     if (!skipParity) {
