@@ -21,6 +21,7 @@ const uint kOpBlurX = 0u;
 const uint kOpBlurYRedevelop = 1u;
 const uint kOpDirect = 2u;
 const uint kOpRedevelopInPlace = 3u;
+const uint kOpCorrection = 4u;   // correction only into the output (DIR pyramid tail)
 
 const uint kGroup = 128u;
 const uint kMaxComponents = 4u;
@@ -498,6 +499,10 @@ void runDirect() {
     return;
   }
   const uint index = y * params.width + x;
+  if (kOp == kOpCorrection) {
+    buf3[index] = vec4(correctionFromDensity(in2[index].rgb), 0.0);
+    return;
+  }
   const vec3 correction = kOp == kOpRedevelopInPlace ? buf3[index].rgb : correctionFromDensity(in2[index].rgb);
   buf3[index] = redevelop(index, correction);
 }
@@ -508,6 +513,6 @@ void main() {
   } else if (kOp == kOpBlurYRedevelop) {
     runBlurYRedevelop();
   } else {
-    runDirect();   // kOpDirect, kOpRedevelopInPlace
+    runDirect();   // kOpDirect, kOpRedevelopInPlace, kOpCorrection
   }
 }

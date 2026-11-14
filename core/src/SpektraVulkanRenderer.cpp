@@ -1516,7 +1516,7 @@ struct VulkanSharedBackend {
   VkShaderModule spaDiffusionFastShaderModule = VK_NULL_HANDLE;
   VkShaderModule spaDirFastShaderModule = VK_NULL_HANDLE;
   std::array<VkPipeline, 3> spaDiffusionFastPipelines{};
-  std::array<VkPipeline, 4> spaDirFastPipelines{};
+  std::array<VkPipeline, 5> spaDirFastPipelines{};
   bool spaBlurFastAvailable = false;
   // SPA-EXT end
 
@@ -2778,6 +2778,7 @@ constexpr uint32_t kSpaBlurFlagAccumulate = 2u;
 constexpr uint32_t kSpaBlurFlagFinal = 4u;
 constexpr uint32_t kSpaBlurFlagLog = 8u;
 constexpr uint32_t kSpaBlurFlagToDestination = 16u;
+constexpr uint32_t kSpaBlurFlagNoResolve = 32u;   // final pass writes the sum (DIR pyramid tail)
 enum : uint32_t {
   kSpaDiffusionOpPyramid = 0u,
   kSpaDiffusionOpBlurX = 1u,
@@ -2786,6 +2787,7 @@ enum : uint32_t {
   kSpaDirOpBlurYRedevelop = 1u,
   kSpaDirOpDirect = 2u,
   kSpaDirOpRedevelopInPlace = 3u,
+  kSpaDirOpCorrection = 4u,
 };
 
 // std430 mirror of BlurEntry / BlurTables in the fast shaders.
@@ -2839,14 +2841,16 @@ struct SpaBlurPlan {
 
 // Normalised Gaussian half-kernel w[0..r] with the legacy shaders' radius
 // (min(ceil(3 sigma), 256)), float exp-ratio recurrence and truncated-sum normalisation.
-uint32_t spaAppendGaussianWeights(std::vector<float> &weights, float sigma, uint32_t &radiusOut) {
+// radiusOverride >= 0 replaces the radius (DIR pyramid tails).
+uint32_t spaAppendGaussianWeights(std::vector<float> &weights, float sigma, uint32_t &radiusOut, int radiusOverride = -1) {
   const uint32_t offset = static_cast<uint32_t>(weights.size());
   if (sigma <= 1.0e-4f) {
     radiusOut = 0u;
     weights.push_back(1.0f);
     return offset;
   }
-  const int radius = std::min(static_cast<int>(std::ceil(3.0f * sigma)), 256);
+  const int radius = radiusOverride >= 0 ? std::min(radiusOverride, 256)
+                                         : std::min(static_cast<int>(std::ceil(3.0f * sigma)), 256);
   const float invSigma2 = 1.0f / std::max(sigma * sigma, 1.0e-8f);
   float weight = std::exp(-0.5f * invSigma2);
   float ratio = std::exp(-1.5f * invSigma2);
@@ -2870,13 +2874,14 @@ uint32_t spaAppendGaussianWeights(std::vector<float> &weights, float sigma, uint
 struct SpaBlurComponent {
   float sigma = 0.0f;
   float cw[3] = {0.0f, 0.0f, 0.0f};
+  int radius = -1;   // >= 0: explicit radius
 };
 
 // Fills one table entry; components are sorted by radius, largest first (the X kernel needs it).
 void spaFillBlurEntry(SpaBlurPlan &plan, SpaBlurEntryGpu &entry, std::vector<SpaBlurComponent> components) {
   std::vector<std::pair<uint32_t, uint32_t>> offsets(components.size());   // (offset, radius)
   for (size_t i = 0; i < components.size(); ++i) {
-    offsets[i].first = spaAppendGaussianWeights(plan.weights, components[i].sigma, offsets[i].second);
+    offsets[i].first = spaAppendGaussianWeights(plan.weights, components[i].sigma, offsets[i].second, components[i].radius);
   }
   std::vector<size_t> order(components.size());
   for (size_t i = 0; i < order.size(); ++i) {
@@ -2901,12 +2906,12 @@ void spaFillBlurEntry(SpaBlurPlan &plan, SpaBlurEntryGpu &entry, std::vector<Spa
   }
 }
 
-// Camera/print diffusion: components at s=1 on the full-resolution grid in chunks of
-// chunkSize planes, components at s=2/4/8 on the box pyramid with one weighted sum per level,
-// bilinear-added in the last full-resolution Y pass (the legacy upsample is linear).
-SpaBlurPlan buildSpaDiffusionPlan(
-  const std::vector<VulkanDiffusionComponent> &components,
-  const std::string &downsampleMode,
+// Components at s=1 on the full-resolution grid in chunks of chunkSize planes, components at
+// s=2/4/8 (level slots 0/1/2, sigma and radius already in level pixels) on the box pyramid with
+// one weighted sum per level, bilinear-added in the last full-resolution Y pass.
+SpaBlurPlan spaBuildLevelPlan(
+  const std::vector<SpaBlurComponent> &fullRes,
+  const std::array<std::vector<SpaBlurComponent>, 3> &levels,
   uint32_t chunkSize,
   uint32_t width,
   uint32_t height,
@@ -2914,26 +2919,10 @@ SpaBlurPlan buildSpaDiffusionPlan(
   uint32_t tileOriginY,
   uint32_t fullWidth,
   uint32_t fullHeight,
-  bool writeLog
+  uint32_t finalFlags
 ) {
   SpaBlurPlan plan;
   chunkSize = std::clamp(chunkSize, 1u, kSpaBlurMaxComponents);
-  std::vector<SpaBlurComponent> fullRes;
-  std::array<std::vector<SpaBlurComponent>, 3> levels;
-  for (const VulkanDiffusionComponent &component : components) {
-    const uint32_t scale = diffusionDownsampleScaleForSigma(downsampleMode, component.sigmaPx);
-    SpaBlurComponent c;
-    c.cw[0] = component.weightR;
-    c.cw[1] = component.weightG;
-    c.cw[2] = component.weightB;
-    if (scale <= 1u) {
-      c.sigma = std::max(component.sigmaPx, 1.0e-6f);
-      fullRes.push_back(c);
-    } else {
-      c.sigma = std::max(component.sigmaPx / static_cast<float>(scale), 1.0e-6f);
-      levels[scale == 2u ? 0u : (scale == 4u ? 1u : 2u)].push_back(c);
-    }
-  }
   uint32_t entryCount = 0u;
   auto nextEntry = [&]() -> SpaBlurEntryGpu * {
     return entryCount < kSpaBlurMaxEntries ? &plan.tables.entries[entryCount++] : nullptr;
@@ -3002,7 +2991,7 @@ SpaBlurPlan buildSpaDiffusionPlan(
     entry->scale = 1u;
     entry->flags = kSpaBlurFlagSourceFull | kSpaBlurFlagToDestination |
       (chunk > 0u ? kSpaBlurFlagAccumulate : 0u) |
-      (chunk + 1u == chunkCount ? (kSpaBlurFlagFinal | (writeLog ? kSpaBlurFlagLog : 0u)) : 0u);
+      (chunk + 1u == chunkCount ? (kSpaBlurFlagFinal | finalFlags) : 0u);
     const uint32_t index = static_cast<uint32_t>(entry - plan.tables.entries);
     if (count > 0u) {
       plan.steps.push_back({kSpaDiffusionOpBlurX, index, true, width, height});
@@ -3013,6 +3002,90 @@ SpaBlurPlan buildSpaDiffusionPlan(
   }
   plan.valid = true;
   return plan;
+}
+
+// Camera/print diffusion: the legacy "auto" scale per component (sigma / scale on the level;
+// the legacy upsample is linear, so one weighted sum per level is exact up to float order).
+SpaBlurPlan buildSpaDiffusionPlan(
+  const std::vector<VulkanDiffusionComponent> &components,
+  const std::string &downsampleMode,
+  uint32_t chunkSize,
+  uint32_t width,
+  uint32_t height,
+  uint32_t tileOriginX,
+  uint32_t tileOriginY,
+  uint32_t fullWidth,
+  uint32_t fullHeight,
+  bool writeLog
+) {
+  std::vector<SpaBlurComponent> fullRes;
+  std::array<std::vector<SpaBlurComponent>, 3> levels;
+  for (const VulkanDiffusionComponent &component : components) {
+    const uint32_t scale = diffusionDownsampleScaleForSigma(downsampleMode, component.sigmaPx);
+    SpaBlurComponent c;
+    c.cw[0] = component.weightR;
+    c.cw[1] = component.weightG;
+    c.cw[2] = component.weightB;
+    if (scale <= 1u) {
+      c.sigma = std::max(component.sigmaPx, 1.0e-6f);
+      fullRes.push_back(c);
+    } else {
+      c.sigma = std::max(component.sigmaPx / static_cast<float>(scale), 1.0e-6f);
+      levels[scale == 2u ? 0u : (scale == 4u ? 1u : 2u)].push_back(c);
+    }
+  }
+  return spaBuildLevelPlan(
+    fullRes, levels, chunkSize, width, height, tileOriginX, tileOriginY, fullWidth, fullHeight,
+    writeLog ? kSpaBlurFlagLog : 0u
+  );
+}
+
+// DIR, approximate tail (SPEKTRAFILM_VULKAN_DIR_TAIL=pyramid; not the reference look, see
+// core/UPSTREAM.md): the correction A as a diffusion source; base at full resolution, each tail
+// on the box pyramid (sigma >= 40 px: s=8, >= 20: s=4, >= 8: s=2) with the variance-compensated
+// level sigma sqrt(sigma^2 - (s^2 - 1) / 4) / s and radius ceil(min(ceil(3 sigma), 256) / s).
+// The final pass writes the correction (no resolve) for the in-place redevelop.
+SpaBlurPlan buildSpaDirPyramidPlan(
+  const std::array<float, kDirFloatCount> &dirFloats,
+  bool tail,
+  uint32_t width,
+  uint32_t height,
+  uint32_t tileOriginX,
+  uint32_t tileOriginY,
+  uint32_t fullWidth,
+  uint32_t fullHeight,
+  uint32_t maxScale
+) {
+  const float tailWeight = std::clamp(dirFloats[16], 0.0f, 1.0f);
+  constexpr float kTailAmplitude[3] = {0.1633f, 0.6496f, 0.1870f};
+  std::vector<SpaBlurComponent> fullRes;
+  std::array<std::vector<SpaBlurComponent>, 3> levels;
+  SpaBlurComponent base;
+  base.sigma = std::max(dirFloats[12], 0.0f);
+  base.cw[0] = base.cw[1] = base.cw[2] = tail ? (1.0f - tailWeight) : 1.0f;
+  fullRes.push_back(base);
+  if (tail) {
+    for (uint32_t k = 0u; k < 3u; ++k) {
+      const float sigma = std::max(dirFloats[13u + k], 0.0f);
+      SpaBlurComponent c;
+      c.cw[0] = c.cw[1] = c.cw[2] = tailWeight * kTailAmplitude[k];
+      const uint32_t scale = std::min(maxScale, sigma >= 40.0f ? 8u : (sigma >= 20.0f ? 4u : (sigma >= 8.0f ? 2u : 1u)));
+      if (scale == 1u) {
+        c.sigma = sigma;
+        fullRes.push_back(c);
+        continue;
+      }
+      const float s = static_cast<float>(scale);
+      c.sigma = std::sqrt(std::max(sigma * sigma - (s * s - 1.0f) * 0.25f, 1.0e-8f)) / s;
+      const int fullRadius = std::min(static_cast<int>(std::ceil(3.0f * sigma)), 256);
+      c.radius = (fullRadius + static_cast<int>(scale) - 1) / static_cast<int>(scale);
+      levels[scale == 2u ? 0u : (scale == 4u ? 1u : 2u)].push_back(c);
+    }
+  }
+  return spaBuildLevelPlan(
+    fullRes, levels, kSpaBlurMaxComponents, width, height, tileOriginX, tileOriginY, fullWidth, fullHeight,
+    kSpaBlurFlagNoResolve
+  );
 }
 
 // DIR: base sigma (and the three tail sigmas) in one entry; coefficient in cw[k][0].
@@ -5657,15 +5730,39 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     (!cameraDiffusionPath || spaCameraDiffusionPlan.valid) &&
     (!printDiffusionPath || spaPrintDiffusionPlan.valid);
   const bool spaDirFast = spaBlurFast && dirPath;
+  // Opt-in approximate DIR tail on the box pyramid (not the reference look).
+  const std::string spaDirTailMode = envStringAny({"SPEKTRAFILM_VULKAN_DIR_TAIL"}, "exact");
+  const uint32_t spaDirTailMaxScale = spaDirTailMode == "pyramid" ? 8u
+    : (spaDirTailMode == "pyramid4" ? 4u : (spaDirTailMode == "pyramid2" ? 2u : 1u));
+  const bool spaDirPyramid = spaDirFast && dirTailPath && spaDirTailMaxScale > 1u;
+  SpaBlurPlan spaDirPyramidPlan;
+  if (spaDirPyramid) {
+    // Only the blur entries (12..16) of the DIR params are needed: same formulas as
+    // makeDirFloatParams(), which needs the film curves (not loaded yet).
+    std::array<float, kDirFloatCount> sigmaParams{};
+    sigmaParams[12] = std::max(params.dirCouplersDiffusionUm, 0.0f) / std::max(filmPixelSizeUm, 1.0e-6f);
+    sigmaParams[13] = std::max(params.dirCouplersDiffusionTailUm, 0.0f) * 0.5360f / std::max(filmPixelSizeUm, 1.0e-6f);
+    sigmaParams[14] = std::max(params.dirCouplersDiffusionTailUm, 0.0f) * 1.5236f / std::max(filmPixelSizeUm, 1.0e-6f);
+    sigmaParams[15] = std::max(params.dirCouplersDiffusionTailUm, 0.0f) * 2.7684f / std::max(filmPixelSizeUm, 1.0e-6f);
+    sigmaParams[16] = std::clamp(params.dirCouplersDiffusionTailWeight, 0.0f, 1.0f);
+    spaDirPyramidPlan = buildSpaDirPyramidPlan(
+      sigmaParams, dirTailPath, static_cast<uint32_t>(width), static_cast<uint32_t>(height),
+      activeTileContext.enabled ? activeTileContext.tileOriginX : 0u,
+      activeTileContext.enabled ? activeTileContext.tileOriginY : 0u,
+      coordinateWidth, coordinateHeight, spaDirTailMaxScale
+    );
+  }
   const uint64_t spaPlaneFloats = std::max<uint64_t>(
     spaDiffusionFast ? std::max(spaCameraDiffusionPlan.planeFloats, spaPrintDiffusionPlan.planeFloats) : 0u,
-    spaDirFast && dirBlurPath
-      ? static_cast<uint64_t>(dirTailPath ? 4u : 1u) * static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 3u
-      : 0u
+    spaDirPyramid ? spaDirPyramidPlan.planeFloats
+      : (spaDirFast && dirBlurPath
+          ? static_cast<uint64_t>(dirTailPath ? 4u : 1u) * static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 3u
+          : 0u)
   );
-  const uint64_t spaLevelFloats = spaDiffusionFast
-    ? std::max(spaCameraDiffusionPlan.levelFloats, spaPrintDiffusionPlan.levelFloats)
-    : 0u;
+  const uint64_t spaLevelFloats = std::max(
+    spaDiffusionFast ? std::max(spaCameraDiffusionPlan.levelFloats, spaPrintDiffusionPlan.levelFloats) : 0u,
+    spaDirPyramidPlan.levelFloats
+  );
   // SPA-EXT end
   const uint32_t halationBoostPassCount = halationBoostEnabled
     ? (halationBoostMilestoneEnabled ? 1u : 3u)
@@ -5994,9 +6091,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     }
     // SPA-EXT begin: fast DIR weight tables (also uploaded without blur: the shader binds them)
     if (spaDirFast) {
-      const SpaBlurPlan spaDirPlan = dirBlurPath
-        ? buildSpaDirPlan(dirFloats, dirTailPath, static_cast<uint32_t>(width), static_cast<uint32_t>(height))
-        : SpaBlurPlan{};
+      const SpaBlurPlan spaDirPlan = spaDirPyramid ? spaDirPyramidPlan
+        : (dirBlurPath ? buildSpaDirPlan(dirFloats, dirTailPath, static_cast<uint32_t>(width), static_cast<uint32_t>(height))
+                       : SpaBlurPlan{});
       const std::vector<uint8_t> spaDirBytes = spaDirPlan.bytes();
       if (!uploadScratchBuffer(coreFrame.spaDirTables, spaDirBytes.data(), spaDirBytes.size(), "DIR blur tables")) {
         return false;
@@ -6883,7 +6980,10 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     const VkDescriptorBufferInfo spaCameraTablesInfo = spaWholeBufferInfo(coreFrame.spaCameraDiffusionTables, coreFrame.spaCameraDiffusionTables);
     const VkDescriptorBufferInfo spaPrintTablesInfo = spaWholeBufferInfo(coreFrame.spaPrintDiffusionTables, coreFrame.spaPrintDiffusionTables);
     const VkDescriptorBufferInfo spaDirTablesInfo = spaWholeBufferInfo(coreFrame.spaDirTables, coreFrame.spaDirTables);
-    std::array<VkWriteDescriptorSet, 12> spaWrites{};
+    const VkDescriptorBufferInfo spaDirPlanesInfo = spaWholeBufferInfo(coreFrame.spaBlurPlanes, coreFrame.filmDensity);
+    const VkDescriptorBufferInfo spaDirPyramidInfo = spaWholeBufferInfo(coreFrame.spaDiffusionPyramid, coreFrame.filmDensity);
+    const VkDescriptorBufferInfo spaDirLevelSumsInfo = spaWholeBufferInfo(coreFrame.spaDiffusionLevelSums, coreFrame.filmDensity);
+    std::array<VkWriteDescriptorSet, 20> spaWrites{};
     uint32_t spaWriteCount = 0u;
     auto spaWrite = [&](VkDescriptorSet set, uint32_t binding, const VkDescriptorBufferInfo &bufferInfo) {
       VkWriteDescriptorSet &write = spaWrites[spaWriteCount++];
@@ -6908,6 +7008,17 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
         spaWrite(coreFrame.dirDescriptorSets[setIndex], 8, dirCorrectionABufferInfo);
       }
       spaWrite(coreFrame.dirDescriptorSets[6], 2, filmDensityBufferInfo);
+    }
+    if (spaDirPyramid) {
+      // DIR set 1 (unused by the fast DIR) drives the diffusion pipelines: the correction A in
+      // the output buffer is the source, the summed correction is written back into it.
+      spaWrite(coreFrame.dirDescriptorSets[1], 0, dirDensityOutputBufferInfo);
+      spaWrite(coreFrame.dirDescriptorSets[1], 1, spaDirPlanesInfo);
+      spaWrite(coreFrame.dirDescriptorSets[1], 3, dirDensityOutputBufferInfo);
+      spaWrite(coreFrame.dirDescriptorSets[1], 4, spaDirPyramidInfo);
+      spaWrite(coreFrame.dirDescriptorSets[1], 5, spaDirLevelSumsInfo);
+      spaWrite(coreFrame.dirDescriptorSets[1], 7, spaDirTablesInfo);
+      spaWrite(coreFrame.dirDescriptorSets[1], 8, spaDirPlanesInfo);
     }
     if (spaWriteCount > 0u) {
       vkUpdateDescriptorSets(device, spaWriteCount, spaWrites.data(), 0, nullptr);
@@ -7334,7 +7445,8 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     insertComputeBarrier();
   };
   // SPA-EXT begin: diffusion / DIR fast blur steps. Profiler op ids continue the legacy ones:
-  // diffusion 14 pyramid, 15 blur_x, 16 blur_y; DIR 7 blur_x, 8 blur_y, 9 direct, 10 redevelop.
+  // diffusion 14 pyramid, 15 blur_x, 16 blur_y; DIR 7 blur_x, 8 blur_y, 9 direct, 10 redevelop,
+  // 11 correction (pyramid tail; its diffusion-pipeline passes appear as dir/op14-16).
   auto spaDispatchBlurStep = [&](
     VkDescriptorSet descriptorSet,
     bool dir,
@@ -7471,7 +7583,13 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
   if (dirPath) {
     insertComputeBarrier();
     // SPA-EXT begin: fast DIR (X from the film density, Y + redevelop; no blur: one direct pass)
-    if (spaDirFast) {
+    if (spaDirPyramid) {
+      spaDispatchBlurStep(coreFrame.dirDescriptorSets[6], true, "dir", {kSpaDirOpCorrection, 0u, true, 0u, 0u});
+      for (const SpaBlurPlan::Step &step : spaDirPyramidPlan.steps) {
+        spaDispatchBlurStep(coreFrame.dirDescriptorSets[1], false, "dir", step);
+      }
+      spaDispatchBlurStep(coreFrame.dirDescriptorSets[6], true, "dir", {kSpaDirOpRedevelopInPlace, 0u, true, 0u, 0u});
+    } else if (spaDirFast) {
       if (dirBlurPath) {
         spaDispatchBlurStep(coreFrame.dirDescriptorSets[0], true, "dir", {kSpaDirOpBlurX, 0u, true, 0u, 0u});
         spaDispatchBlurStep(coreFrame.dirDescriptorSets[6], true, "dir", {kSpaDirOpBlurYRedevelop, 0u, true, 0u, 0u});

@@ -167,6 +167,12 @@ reference look (gate: `camera_diffusion`, `print_diffusion`, `dir` cases). Block
      (correction + redevelop, bit-exact).
    - Shared arrays are sized by the op specialisation constant, so a pipeline only reserves the
      shared memory of its own op (the X strip cost the Y/redevelop pipelines occupancy).
+   - Opt-in, NOT the reference look: `SPEKTRAFILM_VULKAN_DIR_TAIL=pyramid2|pyramid4|pyramid`
+     puts the DIR tail sigmas on the box pyramid (max level s=2/4/8) with the
+     variance-compensated level sigma `sqrt(sigma^2 - (s^2 - 1) / 4) / s` and radius
+     `ceil(min(ceil(3 sigma), 256) / s)`, run through the diffusion pipelines (DIR set 1:
+     correction A in the output buffer as the source, `kFlagNoResolve` final pass writes the
+     summed correction back) followed by the in-place redevelop. Default `exact`.
    Weight tables (normalised, legacy radius and exp-ratio recurrence) are built on the CPU.
    `SPEKTRAFILM_VULKAN_BLUR_IMPL=legacy` selects the legacy passes (flag shared with the
    halation/scanner-post work, read by `spaDiffusionDirLegacyBlur()`).

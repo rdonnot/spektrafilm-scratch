@@ -38,6 +38,7 @@ const uint kFlagAccumulate = 2u;
 const uint kFlagFinal = 4u;
 const uint kFlagLog = 8u;
 const uint kFlagToDestination = 16u;
+const uint kFlagNoResolve = 32u;   // final pass writes the sum (DIR pyramid tail)
 
 const float kLog10E = 0.4342944819032518;
 
@@ -525,6 +526,10 @@ void runBlurY() {
               const vec3 s11 = sampleLevelSum(slot, base.x + 1, base.y + 1);
               value += mix(mix(s00, s10, t.x), mix(s01, s11, t.x), t.y);
             }
+          }
+          if ((flags & kFlagNoResolve) != 0u) {
+            destinationPixels[index] = vec4(value, 0.0);
+            continue;
           }
           const vec4 raw = sourcePixels[index];
           const vec4 resolved = vec4(mix(raw.rgb, value, scatter), raw.a);
