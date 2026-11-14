@@ -1885,7 +1885,7 @@ private:
       );
     }
     // kSpSharedTotal in SpektraScannerPost.comp
-    spaScannerPostFusedPipeline = spaCreateSpecializedPipeline(scannerPostShaderModule, 9u, 32u, 8u, 8294u, 1u);
+    spaScannerPostFusedPipeline = spaCreateSpecializedPipeline(scannerPostShaderModule, 9u, 32u, 16u, 8550u, 1u);
   }
 
   void spaDestroyFusedPipelines() {
@@ -5352,7 +5352,7 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
   bool spaScannerPostFused = false;
   if (spaFusedBlur && (printGlarePath || scannerBlurPath || scannerUnsharpPath) &&
       backend->spaScannerPostFusedPipeline != VK_NULL_HANDLE) {
-    // Shared-memory layout of spaFusedScannerPost (32x8 tile, 8192 floats, radius <= 16).
+    // Shared-memory layout of spaFusedScannerPost (32x16 tile, 8448 floats, radius <= 16).
     const int rg = printGlarePath && printGlareBlurPath ? spaRadiusBound(std::max(params.glareBlur, 0.0f)) : 0;
     const int rs = scannerBlurPath
       ? spaRadiusBound(std::max(scannerSigmaUmFromMtf50(params.scannerMtf50LpMm) / std::max(filmPixelSizeUm, 1.0e-6f), 0.0f))
@@ -5361,7 +5361,7 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
       ? spaRadiusBound(std::max(params.scannerUnsharpRadiusUm, 0.0f) / std::max(filmPixelSizeUm, 1.0e-6f))
       : 0;
     const int tw = 32;
-    const int th = 8;
+    const int th = 16;
     const int rq = ru;
     const int rp = rs + ru;
     const int rn = rg + rs + ru;
@@ -5376,7 +5376,7 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     if (ru > 0) {
       slotB = std::max(slotB, 3 * tw * (th + 2 * rq));
     }
-    spaScannerPostFused = rg <= 16 && rs <= 16 && ru <= 16 && slotA + slotB <= 8192;
+    spaScannerPostFused = rg <= 16 && rs <= 16 && ru <= 16 && slotA + slotB <= 8448;
   }
   // 3 bounce X planes, blocks of 8 pixels x rgb per row (see spaPlaneBlockBase in the shader)
   const VkDeviceSize spaBouncePlanesByteCount =
@@ -7294,7 +7294,7 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
 
   if (scannerPostPath) {
     insertComputeBarrier();
-    // SPA-EXT begin: fused scanner post: one 32x8-tile pass (flags: glare, glare blur,
+    // SPA-EXT begin: fused scanner post: one 32x16-tile pass (flags: glare, glare blur,
     // scanner blur, unsharp) straight into the destination
     if (spaScannerPostFused) {
       pushConstants._pad0 = 9u;  // kOpFusedScannerPost
@@ -7310,7 +7310,7 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
       vkCmdDispatch(
         commandBuffer,
         (std::max(pushConstants.activeWidth, 1u) + 31u) / 32u,
-        (std::max(pushConstants.activeHeight, 1u) + 7u) / 8u,
+        (std::max(pushConstants.activeHeight, 1u) + 15u) / 16u,
         1u
       );
       spaProfileMark("scanner_post", 9u, 0, -1, 0, -1, pushConstants.activeWidth, pushConstants.activeHeight, 1u);
