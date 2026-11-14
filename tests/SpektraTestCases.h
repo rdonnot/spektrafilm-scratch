@@ -30,6 +30,7 @@ struct EffectSet {
     bool printDiffusion = false;
     bool dir = false;
     bool scanner = false;
+    bool halationBoost = false;   // halationBoostEv > 0 (frame-max boost before halation)
     Grain grain = Grain::Off;
     bool autoExposure = false;
 
@@ -78,6 +79,7 @@ inline bool parseEffects(const std::string &text, EffectSet &e) {
         else if (item == "print_diffusion") e.printDiffusion = true;
         else if (item == "dir") e.dir = true;
         else if (item == "scanner" || item == "scanner_post") e.scanner = true;
+        else if (item == "halation_boost") e.halation = e.halationBoost = true;
         else return false;
     }
     return true;
@@ -97,6 +99,7 @@ inline std::string describe(const EffectSet &e) {
     add(e.dir, "dir");
     add(e.scanner, "scanner");
     if (e.halation && e.cameraDiffusion && e.printDiffusion && e.dir && e.scanner) s = "all effects";
+    if (e.halationBoost) s += "+boost";
     if (s.empty()) s = "core";
     s += std::string(" + grain ") + grainName(e.grain);
     if (e.autoExposure) s += " + auto exposure";
@@ -125,6 +128,11 @@ inline spektrafilm::RenderParams makeEffectParams(const EffectSet &e) {
         params.halationStrengthR = 0.035f;
         params.halationStrengthG = 0.012f;
         params.halationStrengthB = 0.002f;
+        if (e.halationBoost) {
+            params.halationBoostEv = 1.5f;
+            params.halationBoostRange = 0.3f;
+            params.halationProtectEv = 2.0f;
+        }
     }
     if (e.cameraDiffusion) {
         params.cameraDiffusionEnabled = true;
@@ -211,6 +219,11 @@ inline EffectSet only(bool EffectSet::*field) {
     e.*field = true;
     return e;
 }
+inline EffectSet halationBoostOnly() {
+    EffectSet e;
+    e.halation = e.halationBoost = true;
+    return e;
+}
 inline EffectSet grainOnly(Grain g) {
     EffectSet e;
     e.grain = g;
@@ -226,6 +239,9 @@ inline std::vector<GateCaseDef> gateCaseDefs() {
     return {
         {"core", EffectSet{}, false, false},
         {"halation", only(&EffectSet::halation), false, false},
+        // halation boost (frame max): references from the baseline core, made separately
+        // (not in the first reference set)
+        {"halation_boost", halationBoostOnly(), false, false},
         {"camera_diffusion", only(&EffectSet::cameraDiffusion), false, false},
         {"print_diffusion", only(&EffectSet::printDiffusion), false, false},
         {"dir", only(&EffectSet::dir), false, false},
@@ -452,7 +468,8 @@ inline const char *groupTitle(const std::string &group) {
 inline std::string describePass(const std::string &name) {
     static const std::map<std::string, std::vector<const char *>> ops = {
         {"halation", {"clear", "blur_x", "blur_y_store", "blur_y_accumulate", "scatter_resolve", "bounce_resolve_log",
-                      "raw_to_log", "boost_max", "boost_reduce_max", "boost_apply"}},
+                      "raw_to_log", "boost_max", "boost_reduce_max", "boost_apply", "fused_scatter",
+                      "fused_bounce_x", "fused_bounce_y", "boost_max_parallel", "boost_info"}},
         {"camera_diffusion", {"clear", "blur_x", "blur_y_accumulate", "resolve", "raw_to_log", "group_blur_x",
                               "group_blur_y_accumulate", "downsample", "downsample_blur_x", "downsample_blur_y",
                               "downsample_upsample_accumulate", "downsample_group_blur_x", "downsample_group_blur_y",
@@ -463,7 +480,7 @@ inline std::string describePass(const std::string &name) {
                  "tail_blur_y_accumulate", "redevelop", "fast_blur_x", "fast_blur_y", "fast_direct", "fast_redevelop", "fast_correction", "-", "-",
                  "tail_pyramid", "tail_blur_x", "tail_blur_y"}},
         {"scanner_post", {"glare_generate", "glare_blur_x", "glare_blur_y", "glare_apply", "scanner_blur_x",
-                          "scanner_blur_y", "unsharp_blur_x", "unsharp_blur_y", "finalize"}},
+                          "scanner_blur_y", "unsharp_blur_x", "unsharp_blur_y", "finalize", "fused"}},
         {"grain", {"preview", "production_layers", "layer_blur_x", "layer_blur_y", "micro_source", "micro_blur_x",
                    "micro_blur_y", "resolve_density", "density_blur_x", "density_blur_y", "apply_controls",
                    "synthesis_layers", "synthesis_resolve_density", "copy_density"}},

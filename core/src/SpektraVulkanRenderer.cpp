@@ -90,6 +90,13 @@ bool envFlagEnabledOrDefaultAny(
   return defaultValue;
 }
 
+// SPA-EXT begin: SPEKTRAFILM_VULKAN_BLUR_IMPL=legacy keeps the original (unfused) blur passes
+bool spaBlurImplLegacy() {
+  const char *value = std::getenv("SPEKTRAFILM_VULKAN_BLUR_IMPL");
+  return value != nullptr && std::strcmp(value, "legacy") == 0;
+}
+// SPA-EXT end
+
 std::string envString(const char *name, const char *defaultValue) {
   const char *value = std::getenv(name);
   return value && value[0] ? std::string(value) : std::string(defaultValue);
@@ -1503,6 +1510,13 @@ struct VulkanSharedBackend {
   VkPipeline dirPipeline = VK_NULL_HANDLE;
   VkPipeline scannerPostPipeline = VK_NULL_HANDLE;
   VkPipeline grainPipeline = VK_NULL_HANDLE;
+  // SPA-EXT begin: specialised halation / scanner-post pipelines (fused passes, boost max).
+  // Optional: VK_NULL_HANDLE (creation failed) means the renderer uses the upstream passes.
+  static constexpr uint32_t kSpaHalationFusedFirstOp = 10u;  // kHalationOpFusedScatter
+  static constexpr uint32_t kSpaHalationFusedCount = 5u;     // ops 10..14
+  VkPipeline spaHalationFusedPipelines[kSpaHalationFusedCount] = {};
+  VkPipeline spaScannerPostFusedPipeline = VK_NULL_HANDLE;
+  // SPA-EXT end
   uint64_t transientBudgetBytes = 0;
   // SPA-EXT begin: device I/O capabilities of the shared device
   bool externalMemoryWin32 = false;
@@ -1616,6 +1630,9 @@ private:
       cleanup();
       return;
     }
+    // SPA-EXT begin: specialised halation / scanner-post pipelines (optional, see members)
+    spaCreateFusedPipelines();
+    // SPA-EXT end
 
     transientBudgetBytes = computeTransientBudgetBytes();
     available = true;
@@ -1892,6 +1909,71 @@ private:
   }
   // SPA-EXT end
 
+  // SPA-EXT begin: specialised pipelines (constant_id 0 = operation, 1/2 = workgroup size,
+  // 3/4 = shared float / uint array lengths; the upstream pipelines keep 1 element each)
+  VkPipeline spaCreateSpecializedPipeline(
+    VkShaderModule shaderModule, uint32_t operation, uint32_t sizeX, uint32_t sizeY,
+    uint32_t sharedFloats, uint32_t sharedUints
+  ) {
+    const uint32_t values[5] = {operation, sizeX, sizeY, std::max(sharedFloats, 1u), std::max(sharedUints, 1u)};
+    VkSpecializationMapEntry entries[5]{};
+    for (uint32_t index = 0; index < 5u; ++index) {
+      entries[index].constantID = index;
+      entries[index].offset = index * sizeof(uint32_t);
+      entries[index].size = sizeof(uint32_t);
+    }
+    VkSpecializationInfo specialization{};
+    specialization.mapEntryCount = 5u;
+    specialization.pMapEntries = entries;
+    specialization.dataSize = sizeof(values);
+    specialization.pData = values;
+
+    VkComputePipelineCreateInfo pipelineInfo{};
+    pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    pipelineInfo.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    pipelineInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    pipelineInfo.stage.module = shaderModule;
+    pipelineInfo.stage.pName = "main";
+    pipelineInfo.stage.pSpecializationInfo = &specialization;
+    pipelineInfo.layout = corePipelineLayout;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline) != VK_SUCCESS) {
+      return VK_NULL_HANDLE;
+    }
+    return pipeline;
+  }
+
+  void spaCreateFusedPipelines() {
+    // Halation ops 10..14 (fused scatter, bounce X, bounce Y, boost max, boost info):
+    // workgroup size and shared floats / uints (kScSharedFloats, kBxSharedFloats,
+    // kBySharedFloats and the 256-entry reduction in SpektraHalation.comp).
+    static const uint32_t halationSpec[kSpaHalationFusedCount][4] = {
+      {32u, 8u, 11024u, 1u}, {64u, 2u, 4644u, 1u}, {8u, 32u, 3888u, 1u}, {256u, 1u, 1u, 256u}, {1u, 1u, 1u, 1u}
+    };
+    for (uint32_t index = 0; index < kSpaHalationFusedCount; ++index) {
+      spaHalationFusedPipelines[index] = spaCreateSpecializedPipeline(
+        halationShaderModule, kSpaHalationFusedFirstOp + index,
+        halationSpec[index][0], halationSpec[index][1], halationSpec[index][2], halationSpec[index][3]
+      );
+    }
+    // kSpSharedTotal in SpektraScannerPost.comp
+    spaScannerPostFusedPipeline = spaCreateSpecializedPipeline(scannerPostShaderModule, 9u, 32u, 16u, 8550u, 1u);
+  }
+
+  void spaDestroyFusedPipelines() {
+    for (VkPipeline &pipeline : spaHalationFusedPipelines) {
+      if (pipeline != VK_NULL_HANDLE) {
+        vkDestroyPipeline(device, pipeline, nullptr);
+        pipeline = VK_NULL_HANDLE;
+      }
+    }
+    if (spaScannerPostFusedPipeline != VK_NULL_HANDLE) {
+      vkDestroyPipeline(device, spaScannerPostFusedPipeline, nullptr);
+      spaScannerPostFusedPipeline = VK_NULL_HANDLE;
+    }
+  }
+  // SPA-EXT end
+
   bool createCopyPipeline() {
     if (!loadShaderModule("shaders/SpektraCopy.comp.spv", copyShaderModule) ||
         !loadShaderModule("shaders/SpektraFormatConvert.comp.spv", formatConvertShaderModule)) {
@@ -2027,6 +2109,9 @@ private:
       if (!poisoned.load()) {
         vkDeviceWaitIdle(device);
       }
+      // SPA-EXT begin: specialised halation / scanner-post pipelines
+      spaDestroyFusedPipelines();
+      // SPA-EXT end
       if (grainPipeline != VK_NULL_HANDLE) {
         vkDestroyPipeline(device, grainPipeline, nullptr);
         grainPipeline = VK_NULL_HANDLE;
@@ -5764,6 +5849,77 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     spaDirPyramidPlan.levelFloats
   );
   // SPA-EXT end
+  // SPA-EXT begin: fused halation / scanner post and the parallel boost max
+  // (SPEKTRAFILM_VULKAN_BLUR_IMPL=legacy: upstream passes). A fused kernel holds its apron in
+  // shared memory, so its radius is bounded; the bound below uses the shader's sigma formulas
+  // with a margin (>= the shader's ceil(3 sigma)), above it the upstream passes run.
+  const bool spaFusedBlur = !spaBlurImplLegacy();
+  auto spaRadiusBound = [](float sigma) {
+    return sigma <= 1.0e-4f ? 0 : static_cast<int>(std::ceil(3.0f * sigma * 1.0001f + 1.0e-4f));
+  };
+  const float spaPixelSizeUm = std::max(filmPixelSizeUm, 1.0e-6f);
+  bool spaHalationFused = false;
+  if (spaFusedBlur && (halationScatterEnabled || halationBounceEnabled) &&
+      backend->spaHalationFusedPipelines[0] != VK_NULL_HANDLE &&
+      backend->spaHalationFusedPipelines[1] != VK_NULL_HANDLE &&
+      backend->spaHalationFusedPipelines[2] != VK_NULL_HANDLE) {
+    const float scatterScale = std::max(params.scatterScale, 0.0f);
+    const int scatterRadius = std::max(
+      spaRadiusBound(2.2f * scatterScale / spaPixelSizeUm),
+      spaRadiusBound(9.7f * 2.7684f * scatterScale / spaPixelSizeUm)
+    );
+    float firstSigmaUm = std::max({params.halationFirstSigmaUmR, params.halationFirstSigmaUmG, params.halationFirstSigmaUmB});
+    if (staticFilm.curves && staticFilm.curves->halationFirstSigmaUm) {
+      firstSigmaUm = std::max({
+        staticFilm.curves->halationFirstSigmaUm[0],
+        staticFilm.curves->halationFirstSigmaUm[1],
+        staticFilm.curves->halationFirstSigmaUm[2]
+      });
+    }
+    const int bounceRadius = spaRadiusBound(
+      std::max(firstSigmaUm, 1.0e-6f) * std::max(params.halationScale, 0.0f) * std::sqrt(3.0f) / spaPixelSizeUm
+    );
+    spaHalationFused = (!halationScatterEnabled || scatterRadius <= 12) &&   // kScRMax
+                       (!halationBounceEnabled || bounceRadius <= 88);       // kBxRMax, kByRMax
+  }
+  const bool spaHalationBoostParallel =
+    spaFusedBlur && halationBoostLocalReductionEnabled &&
+    backend->spaHalationFusedPipelines[3] != VK_NULL_HANDLE &&
+    backend->spaHalationFusedPipelines[4] != VK_NULL_HANDLE;
+  // ---- the scanner post block is in the halation block for locality: its flags are known here
+  bool spaScannerPostFused = false;
+  if (spaFusedBlur && (printGlarePath || scannerBlurPath || scannerUnsharpPath) &&
+      backend->spaScannerPostFusedPipeline != VK_NULL_HANDLE) {
+    // Shared-memory layout of spaFusedScannerPost (32x16 tile, 8448 floats, radius <= 16).
+    const int rg = printGlarePath && printGlareBlurPath ? spaRadiusBound(std::max(params.glareBlur, 0.0f)) : 0;
+    const int rs = scannerBlurPath
+      ? spaRadiusBound(std::max(scannerSigmaUmFromMtf50(params.scannerMtf50LpMm) / std::max(filmPixelSizeUm, 1.0e-6f), 0.0f))
+      : 0;
+    const int ru = scannerUnsharpPath
+      ? spaRadiusBound(std::max(params.scannerUnsharpRadiusUm, 0.0f) / std::max(filmPixelSizeUm, 1.0e-6f))
+      : 0;
+    const int tw = 32;
+    const int th = 16;
+    const int rq = ru;
+    const int rp = rs + ru;
+    const int rn = rg + rs + ru;
+    const int slotA = std::max(4 * (tw + 2 * rp) * (th + 2 * rp), (printGlarePath && rg > 0) ? (tw + 2 * rn) * (th + 2 * rn) : 0);
+    int slotB = 0;
+    if (printGlarePath) {
+      slotB = std::max(slotB, rg > 0 ? (tw + 2 * rp) * (th + 2 * rn) : (tw + 2 * rn) * (th + 2 * rn));
+    }
+    if (rs > 0) {
+      slotB = std::max(slotB, 4 * (tw + 2 * rq) * (th + 2 * rp));
+    }
+    if (ru > 0) {
+      slotB = std::max(slotB, 3 * tw * (th + 2 * rq));
+    }
+    spaScannerPostFused = rg <= 16 && rs <= 16 && ru <= 16 && slotA + slotB <= 8448;
+  }
+  // 3 bounce X planes, blocks of 8 pixels x rgb per row (see spaPlaneBlockBase in the shader)
+  const VkDeviceSize spaBouncePlanesByteCount =
+    3u * static_cast<VkDeviceSize>(height) * ((static_cast<VkDeviceSize>(width) + 7u) / 8u) * 24u * sizeof(float);
+  // SPA-EXT end
   const uint32_t halationBoostPassCount = halationBoostEnabled
     ? (halationBoostMilestoneEnabled ? 1u : 3u)
     : 0u;
@@ -5905,6 +6061,18 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
       !ensurePrivateScratchBuffer(coreFrame.filmDensity, pixelStorageByteCount, "core film density")) {
     return false;
   }
+  // SPA-EXT begin: fused halation buffers: raw A = the 3 bounce X planes (9 floats/px),
+  // raw D = scatter output (only when the bounce follows), log raw; no raw B / C.
+  if (spaHalationFused) {
+    if ((halationBounceEnabled &&
+         !ensurePrivateScratchBuffer(coreFrame.halationRawA, spaBouncePlanesByteCount, "core halation bounce planes")) ||
+        (halationScatterEnabled && halationBounceEnabled &&
+         !ensurePrivateScratchBuffer(coreFrame.halationRawD, pixelStorageByteCount, "core halation raw D")) ||
+        !ensurePrivateScratchBuffer(coreFrame.halationLogRaw, pixelStorageByteCount, "core halation log raw")) {
+      return false;
+    }
+  } else
+  // SPA-EXT end
   if (halationPassEnabled &&
       (!ensurePrivateScratchBuffer(coreFrame.halationRawA, pixelStorageByteCount, "core halation raw A") ||
        !ensurePrivateScratchBuffer(coreFrame.halationRawB, pixelStorageByteCount, "core halation raw B") ||
@@ -5977,6 +6145,13 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
        !ensurePrivateScratchBuffer(coreFrame.dirDensity, pixelStorageByteCount, "core DIR density"))) {
     return false;
   }
+  // SPA-EXT begin: fused scanner post: only the input plane (A); no B / C / glare A / glare B
+  if (spaScannerPostFused) {
+    if (!ensurePrivateScratchBuffer(coreFrame.scannerPostA, pixelStorageByteCount, "core scanner post A")) {
+      return false;
+    }
+  } else {
+  // SPA-EXT end
   if (scannerPostPath &&
       (!ensurePrivateScratchBuffer(coreFrame.scannerPostA, pixelStorageByteCount, "core scanner post A") ||
        !ensurePrivateScratchBuffer(coreFrame.scannerPostB, pixelStorageByteCount, "core scanner post B") ||
@@ -5988,6 +6163,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
        !ensurePrivateScratchBuffer(coreFrame.printGlareB, pixelStorageByteCount, "core print glare B"))) {
     return false;
   }
+  // SPA-EXT begin: end of the upstream scanner post allocation (else branch)
+  }
+  // SPA-EXT end
   if (grainPath &&
       (!ensurePrivateScratchBuffer(coreFrame.grainDensityA, pixelStorageByteCount, "core grain density A") ||
        !ensurePrivateScratchBuffer(coreFrame.grainDensityB, pixelStorageByteCount, "core grain density B"))) {
@@ -6469,6 +6647,12 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
   halationLogRawBufferInfo.buffer = coreFrame.halationLogRaw.buffer;
   halationLogRawBufferInfo.offset = 0;
   halationLogRawBufferInfo.range = pixelStorageByteCount;
+  // SPA-EXT begin: fused bounce: raw A holds the 3 bounce X planes (rgb float, plane-major)
+  VkDescriptorBufferInfo spaBouncePlanesBufferInfo{};
+  spaBouncePlanesBufferInfo.buffer = coreFrame.halationRawA.buffer;
+  spaBouncePlanesBufferInfo.offset = 0;
+  spaBouncePlanesBufferInfo.range = spaBouncePlanesByteCount;
+  // SPA-EXT end
   VkDescriptorBufferInfo diffusionTempBufferInfo{};
   diffusionTempBufferInfo.buffer = coreFrame.diffusionTemp.buffer;
   diffusionTempBufferInfo.offset = 0;
@@ -6841,6 +7025,18 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     writeStorageBuffer(set, 27, frameFloatsBufferInfo);
     writeStorageBuffer(set, 28, frameIntsBufferInfo);
   };
+  // SPA-EXT begin: fused scanner post: set 8 = (A, A, A, destination); B / C / glare planes
+  // are not allocated on this path, so the upstream sets are not written.
+  if (spaScannerPostFused) {
+    writeScannerPostSet(
+      coreFrame.scannerPostDescriptorSets[8],
+      scannerPostABufferInfo,
+      scannerPostABufferInfo,
+      scannerPostABufferInfo,
+      destinationBufferInfo
+    );
+  } else
+  // SPA-EXT end
   if (scannerPostPath) {
     const VkDescriptorBufferInfo &postGlareBufferInfo = printGlarePath ? scannerPostBBufferInfo : scannerPostABufferInfo;
     const VkDescriptorBufferInfo &postBlurBufferInfo = scannerBlurPath ? scannerPostABufferInfo : postGlareBufferInfo;
@@ -6945,6 +7141,18 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
           halationBoostInfoBufferInfo,
           halationBoostedRawBufferInfo
         );
+        // SPA-EXT begin: parallel boost max: set 10 = (raw, bits) as upstream; set 11 reads the
+        // bits (chunk buffer, word 0) from binding 2 and writes the info to binding 1.
+        if (spaHalationBoostParallel) {
+          writeHalationSet(
+            coreFrame.halationDescriptorSets[11],
+            halationBoostChunksBufferInfo,
+            halationBoostInfoBufferInfo,
+            halationBoostChunksBufferInfo,
+            halationBoostedRawBufferInfo
+          );
+        }
+        // SPA-EXT end
       }
       const VkDescriptorBufferInfo &boostApplyInfoBufferInfo = halationBoostMilestoneEnabled
         ? tiledHalationBoostInfoBufferInfo
@@ -6960,6 +7168,26 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     const VkDescriptorBufferInfo &scatterSourceBufferInfo = cameraDiffusionPath
       ? cameraDiffusionRawBufferInfo
       : (halationBoostEnabled ? halationBoostedRawBufferInfo : filmRawBufferInfo);
+    // SPA-EXT begin: fused halation sets (0 = scatter, 7 = bounce X, 8 = bounce Y). Every
+    // statically used binding (0..3, 27) gets a valid buffer; the upstream sets reference
+    // raw B / C, which the fused path does not allocate, so they are not written.
+    if (spaHalationFused) {
+      const VkDescriptorBufferInfo &spaBounceSource = halationScatterEnabled ? halationRawDBufferInfo : scatterSourceBufferInfo;
+      if (halationScatterEnabled) {
+        writeHalationSet(
+          coreFrame.halationDescriptorSets[0],
+          scatterSourceBufferInfo,
+          halationLogRawBufferInfo,
+          scatterSourceBufferInfo,
+          halationBounceEnabled ? halationRawDBufferInfo : halationLogRawBufferInfo
+        );
+      }
+      if (halationBounceEnabled) {
+        writeHalationSet(coreFrame.halationDescriptorSets[7], spaBounceSource, spaBouncePlanesBufferInfo, spaBounceSource, halationLogRawBufferInfo);
+        writeHalationSet(coreFrame.halationDescriptorSets[8], spaBounceSource, spaBouncePlanesBufferInfo, spaBounceSource, halationLogRawBufferInfo);
+      }
+    } else {
+    // SPA-EXT end
     writeHalationSet(coreFrame.halationDescriptorSets[0], scatterSourceBufferInfo, halationRawABufferInfo, halationRawABufferInfo, halationRawABufferInfo);
     writeHalationSet(coreFrame.halationDescriptorSets[1], halationRawABufferInfo, halationRawBBufferInfo, halationRawABufferInfo, halationRawBBufferInfo);
     writeHalationSet(coreFrame.halationDescriptorSets[2], scatterSourceBufferInfo, halationRawCBufferInfo, halationRawABufferInfo, halationRawCBufferInfo);
@@ -6971,6 +7199,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     writeHalationSet(coreFrame.halationDescriptorSets[7], bounceSourceBufferInfo, halationRawABufferInfo, halationRawABufferInfo, halationRawABufferInfo);
     writeHalationSet(coreFrame.halationDescriptorSets[8], halationRawABufferInfo, halationRawCBufferInfo, halationRawABufferInfo, halationRawCBufferInfo);
     writeHalationSet(coreFrame.halationDescriptorSets[9], bounceSourceBufferInfo, halationRawCBufferInfo, halationRawABufferInfo, halationLogRawBufferInfo);
+    // SPA-EXT begin: end of the upstream halation sets (else branch)
+    }
+    // SPA-EXT end
   }
   vkUpdateDescriptorSets(device, writeCount, writes.data(), 0, nullptr);
   // SPA-EXT begin: fast diffusion / DIR extra bindings (own update, after the main one): 7 = weight
@@ -7308,6 +7539,28 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     // SPA-EXT end
     insertComputeBarrier();
   };
+  // SPA-EXT begin: specialised halation pipelines (ops 10..14), explicit group counts
+  auto spaDispatchHalationFused = [&](
+    VkDescriptorSet descriptorSet, uint32_t operation, uint32_t value, uint32_t groupsX, uint32_t groupsY,
+    uint32_t markWidth, uint32_t markHeight
+  ) {
+    pushConstants._pad0 = operation;
+    pushConstants._pad1 = value;
+    pushConstants._pad2 = 0u;
+    vkCmdBindPipeline(
+      commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+      backend->spaHalationFusedPipelines[operation - VulkanSharedBackend::kSpaHalationFusedFirstOp]
+    );
+    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, corePipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
+    vkCmdPushConstants(commandBuffer, corePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstants), &pushConstants);
+    vkCmdDispatch(commandBuffer, std::max(groupsX, 1u), std::max(groupsY, 1u), 1u);
+    spaProfileMark("halation", operation, 0, -1, 0, -1, markWidth, markHeight, 1u);
+    insertComputeBarrier();
+  };
+  auto spaActiveGroups = [&](uint32_t extent, uint32_t perGroup) {
+    return (std::max(extent, 1u) + perGroup - 1u) / perGroup;
+  };
+  // SPA-EXT end
   auto dispatchDiffusion = [&](VkDescriptorSet descriptorSet, uint32_t operation, uint32_t component) {
     pushConstants._pad0 = operation;
     pushConstants._pad1 = component;
@@ -7506,6 +7759,33 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     insertComputeBarrier();
 
     if (halationBoostEnabled) {
+      // SPA-EXT begin: parallel boost max: zero the bits word, one grid-stride reduction pass
+      // (workgroup tree + atomicMax), then the 1-thread info pass. Replaces the serial chunk
+      // loop + single-thread reduction over ~32K chunks at UHD.
+      if (halationBoostLocalReductionEnabled && spaHalationBoostParallel) {
+        VkMemoryBarrier clearBarrier{};
+        clearBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        clearBarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        clearBarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+          commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+          0, 1, &clearBarrier, 0, nullptr, 0, nullptr
+        );
+        vkCmdFillBuffer(commandBuffer, coreFrame.halationBoostChunks.buffer, 0, sizeof(uint32_t), 0u);
+        clearBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        clearBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+          commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+          0, 1, &clearBarrier, 0, nullptr, 0, nullptr
+        );
+        const uint32_t boostPixelCount = pushConstants.width * pushConstants.height;
+        spaDispatchHalationFused(
+          coreFrame.halationDescriptorSets[10], 13u /* kOpBoostMaxReduce */, 0u,
+          std::min(spaActiveGroups(boostPixelCount, 256u), 2048u), 1u, boostPixelCount, 1u
+        );
+        spaDispatchHalationFused(coreFrame.halationDescriptorSets[11], 14u /* kOpBoostInfoFromBits */, 0u, 1u, 1u, 1u, 1u);
+      } else
+      // SPA-EXT end
       if (halationBoostLocalReductionEnabled) {
         dispatchHalation1D(
           coreFrame.halationDescriptorSets[10],
@@ -7545,6 +7825,30 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     }
 
     if (halationPassEnabled) {
+      // SPA-EXT begin: fused halation: scatter (2D tile, resolve, log when no bounce),
+      // bounce X (3 planes), bounce Y (weights, resolve, log)
+      if (spaHalationFused) {
+        if (halationScatterEnabled) {
+          spaDispatchHalationFused(
+            coreFrame.halationDescriptorSets[0], 10u /* kOpFusedScatter */, halationBounceEnabled ? 0u : 1u,
+            spaActiveGroups(pushConstants.activeWidth, 32u), spaActiveGroups(pushConstants.activeHeight, 16u),
+            pushConstants.activeWidth, pushConstants.activeHeight
+          );
+        }
+        if (halationBounceEnabled) {
+          spaDispatchHalationFused(
+            coreFrame.halationDescriptorSets[7], 11u /* kOpFusedBounceX */, 0u,
+            ((pushConstants.activeOriginX & 7u) + pushConstants.activeWidth + 511u) / 512u, spaActiveGroups(pushConstants.activeHeight, 2u),
+            pushConstants.activeWidth, pushConstants.activeHeight
+          );
+          spaDispatchHalationFused(
+            coreFrame.halationDescriptorSets[8], 12u /* kOpFusedBounceY */, 0u,
+            ((pushConstants.activeOriginX & 7u) + pushConstants.activeWidth + 7u) / 8u, spaActiveGroups(pushConstants.activeHeight, 256u),
+            pushConstants.activeWidth, pushConstants.activeHeight
+          );
+        }
+      } else {
+      // SPA-EXT end
       if (halationScatterEnabled) {
         dispatchHalation(coreFrame.halationDescriptorSets[0], kHalationOpBlurX, kHalationSigmaScatterCore, 0u);
         dispatchHalation(coreFrame.halationDescriptorSets[1], kHalationOpBlurYStore, kHalationSigmaScatterCore, 0u);
@@ -7565,6 +7869,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
       } else {
         dispatchHalation(coreFrame.halationDescriptorSets[9], kHalationOpRawToLog, 0u, 0u);
       }
+      // SPA-EXT begin: end of the upstream halation passes (else branch)
+      }
+      // SPA-EXT end
       consumeSpatialRadius(halationRadius);
     }
 
@@ -7723,6 +8030,29 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
 
   if (scannerPostPath) {
     insertComputeBarrier();
+    // SPA-EXT begin: fused scanner post: one 32x16-tile pass (flags: glare, glare blur,
+    // scanner blur, unsharp) straight into the destination
+    if (spaScannerPostFused) {
+      pushConstants._pad0 = 9u;  // kOpFusedScannerPost
+      pushConstants._pad1 = (printGlarePath ? 1u : 0u) | (printGlareBlurPath ? 2u : 0u) |
+                            (scannerBlurPath ? 4u : 0u) | (scannerUnsharpPath ? 8u : 0u);
+      pushConstants._pad2 = 0u;
+      vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, backend->spaScannerPostFusedPipeline);
+      vkCmdBindDescriptorSets(
+        commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, corePipelineLayout, 0, 1,
+        &coreFrame.scannerPostDescriptorSets[8], 0, nullptr
+      );
+      vkCmdPushConstants(commandBuffer, corePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pushConstants), &pushConstants);
+      vkCmdDispatch(
+        commandBuffer,
+        (std::max(pushConstants.activeWidth, 1u) + 31u) / 32u,
+        (std::max(pushConstants.activeHeight, 1u) + 15u) / 16u,
+        1u
+      );
+      spaProfileMark("scanner_post", 9u, 0, -1, 0, -1, pushConstants.activeWidth, pushConstants.activeHeight, 1u);
+      insertComputeBarrier();
+    } else {
+    // SPA-EXT end
     if (printGlarePath) {
       dispatchScannerPost(coreFrame.scannerPostDescriptorSets[0], kScannerPostOpPrintGlareGenerate);
       if (printGlareBlurPath) {
@@ -7740,6 +8070,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
       dispatchScannerPost(coreFrame.scannerPostDescriptorSets[7], kScannerPostOpUnsharpBlurY);
     }
     dispatchScannerPost(coreFrame.scannerPostDescriptorSets[8], kScannerPostOpFinalize);
+    // SPA-EXT begin: end of the upstream scanner post passes (else branch)
+    }
+    // SPA-EXT end
     consumeSpatialRadius(scannerPostRadius);
   }
 

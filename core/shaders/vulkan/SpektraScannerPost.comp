@@ -536,7 +536,311 @@ vec3 finalizeOutputRgb(vec3 rgb) {
   return encodeOutputRgb(outputGamutCompressDisplaySdr(rgb));
 }
 
+// SPA-EXT begin: fused scanner post (specialised pipeline only)
+// One workgroup = one 32x16 output tile (32x16 threads): glare noise -> glare blur X/Y -> apply -> scanner
+// blur X/Y -> unsharp blur X/Y -> finalize, every intermediate in shared memory. The renderer
+// creates this pipeline with kSpecOperation = kOpFusedScannerPost; the upstream pipeline keeps
+// 0xffffffff and never reaches it. Every stage is computed only at in-image pixels of its
+// region and read back at CLAMPED coordinates, so out-of-image taps see the clamped pixel's
+// value exactly like the separate full-frame passes (the glare hash is not recomputed there).
+// Sums use the upstream gaussianSampleX/Y tap order and normalisation.
+layout(local_size_x_id = 1, local_size_y_id = 2) in;
+layout(constant_id = 0) const uint kSpecOperation = 0xffffffffu;
+const uint kOpFusedScannerPost = 9u;
+const uint kSpFlagGlare = 1u;
+const uint kSpFlagGlareBlur = 2u;
+const uint kSpFlagScannerBlur = 4u;
+const uint kSpFlagUnsharp = 8u;
+const int kSpTW = 32;
+const int kSpTH = 16;
+const int kSpSharedFloats = 8448;  // the renderer checks the layout fits, else legacy passes
+const int kSpRMax = 16;
+const int kSpTaps = 2 * kSpRMax + 1;
+const int kSpWeightsOff = kSpSharedFloats;
+const int kSpWeightSumsOff = kSpWeightsOff + 3 * kSpTaps;
+const int kSpSharedTotal = kSpWeightSumsOff + 3;  // 8550
+// One shared array sized by a specialisation constant: the upstream pipeline keeps the
+// default (1 element) and pays no shared memory for this kernel; the fused pipeline is
+// created with kSpSharedTotal.
+layout(constant_id = 3) const int kSpaSharedFloats = 1;
+shared float spaSp[kSpaSharedFloats];
+
+struct SpaRegion {
+  ivec2 origin;
+  ivec2 size;
+  int base;
+  int channels;
+};
+
+SpaRegion spaRegion(ivec2 origin, ivec2 size, int base, int channels) {
+  SpaRegion r;
+  r.origin = origin;
+  r.size = size;
+  r.base = base;
+  r.channels = channels;
+  return r;
+}
+
+int spaRegionFloats(SpaRegion r) {
+  return r.size.x * r.size.y * r.channels;
+}
+
+// p must be an in-image pixel inside the region.
+int spaRegionIndex(SpaRegion r, ivec2 p) {
+  return r.base + ((p.y - r.origin.y) * r.size.x + (p.x - r.origin.x)) * r.channels;
+}
+
+ivec2 spaRegionCell(SpaRegion r, int cell) {
+  const int row = cell / r.size.x;
+  return r.origin + ivec2(cell - row * r.size.x, row);
+}
+
+ivec2 spaClampPixel(ivec2 p) {
+  return ivec2(int(safeIndex(p.x, params.width)), int(safeIndex(p.y, params.height)));
+}
+
+bool spaInImage(ivec2 p) {
+  return p.x >= 0 && p.y >= 0 && p.x < int(params.width) && p.y < int(params.height);
+}
+
+float spaLoad1(SpaRegion r, ivec2 p) {
+  return spaSp[spaRegionIndex(r, spaClampPixel(p))];
+}
+
+vec4 spaLoad4(SpaRegion r, ivec2 p) {
+  const int i = spaRegionIndex(r, spaClampPixel(p));
+  return vec4(spaSp[i], spaSp[i + 1], spaSp[i + 2], spaSp[i + 3]);
+}
+
+vec3 spaLoad3(SpaRegion r, ivec2 p) {
+  const int i = spaRegionIndex(r, spaClampPixel(p));
+  return vec3(spaSp[i], spaSp[i + 1], spaSp[i + 2]);
+}
+
+void spaStore1(SpaRegion r, ivec2 p, float v) {
+  spaSp[spaRegionIndex(r, p)] = v;
+}
+
+void spaStore4(SpaRegion r, ivec2 p, vec4 v) {
+  const int i = spaRegionIndex(r, p);
+  spaSp[i] = v.x;
+  spaSp[i + 1] = v.y;
+  spaSp[i + 2] = v.z;
+  spaSp[i + 3] = v.w;
+}
+
+void spaStore3(SpaRegion r, ivec2 p, vec3 v) {
+  const int i = spaRegionIndex(r, p);
+  spaSp[i] = v.x;
+  spaSp[i + 1] = v.y;
+  spaSp[i + 2] = v.z;
+}
+
+// Function argument, not a constant index: the array's declared (default) size is 1.
+float spaSpWeightSum(int stage) {
+  return spaSp[kSpWeightSumsOff + stage];
+}
+
+float spaWeight(int stage, int offset) {
+  return spaSp[kSpWeightsOff + stage * kSpTaps + offset + kSpRMax];
+}
+
+// 0 = identity (stage off, or sigma <= 1e-4 where the upstream blur returns the source).
+int spaStageRadius(bool enabled, float sigma) {
+  if (!enabled || sigma <= 1.0e-4) {
+    return 0;
+  }
+  return min(min(int(ceil(3.0 * sigma)), 256), kSpRMax);
+}
+
+void spaFusedScannerPost() {
+  const int lid = int(gl_LocalInvocationIndex);
+  const int tx = int(gl_LocalInvocationID.x);
+  const int ty = int(gl_LocalInvocationID.y);
+  const uint flags = params._pad1;
+  const ivec2 tile = ivec2(int(params.activeOriginX), int(params.activeOriginY)) +
+    ivec2(gl_WorkGroupID.xy) * ivec2(kSpTW, kSpTH);
+  const ivec2 tileSize = ivec2(kSpTW, kSpTH);
+  const bool glare = (flags & kSpFlagGlare) != 0u;
+  float sigma[3];
+  sigma[0] = max(f(kFrameGlareBlur), 0.0);
+  sigma[1] = max(f(kFrameScannerBlurSigmaPx), 0.0);
+  sigma[2] = max(f(kFrameScannerUnsharpSigmaPx), 0.0);
+  int radius[3];
+  radius[0] = spaStageRadius(glare && (flags & kSpFlagGlareBlur) != 0u, sigma[0]);
+  radius[1] = spaStageRadius((flags & kSpFlagScannerBlur) != 0u, sigma[1]);
+  radius[2] = spaStageRadius((flags & kSpFlagUnsharp) != 0u, sigma[2]);
+  const int rg = radius[0];
+  const int rs = radius[1];
+  const int ru = radius[2];
+  const int rq = ru;
+  const int rp = rs + ru;
+  const int rn = rg + rs + ru;
+  // Interior tile: every region lies inside the image, so taps need no clamping and are a
+  // fixed index step from the center (the clamped path gives the same indices there).
+  const int reach = glare ? rn : rp;
+  const bool interior = tile.x - reach >= 0 && tile.y - reach >= 0 &&
+    tile.x + kSpTW + reach <= int(params.width) && tile.y + kSpTH + reach <= int(params.height);
+
+  // Slot A (offset 0): glare noise (when blurred), P = applied glare, Q = scanner blur.
+  // Slot B: glare X / unblurred noise, scanner X, unsharp X. A stage never overwrites a
+  // buffer it reads.
+  SpaRegion pReg = spaRegion(tile - ivec2(rp), tileSize + ivec2(2 * rp), 0, 4);
+  SpaRegion qReg = spaRegion(tile - ivec2(rq), tileSize + ivec2(2 * rq), 0, 4);
+  SpaRegion nReg = spaRegion(tile - ivec2(rn), tileSize + ivec2(2 * rn), 0, 1);
+  const int slotA = max(spaRegionFloats(pReg), (glare && rg > 0) ? spaRegionFloats(nReg) : 0);
+  nReg.base = rg > 0 ? 0 : slotA;
+  const SpaRegion gxReg = spaRegion(ivec2(tile.x - rp, tile.y - rn), ivec2(kSpTW + 2 * rp, kSpTH + 2 * rn), slotA, 1);
+  const SpaRegion sxReg = spaRegion(ivec2(tile.x - rq, tile.y - rp), ivec2(kSpTW + 2 * rq, kSpTH + 2 * rp), slotA, 4);
+  const SpaRegion uxReg = spaRegion(ivec2(tile.x, tile.y - rq), ivec2(kSpTW, kSpTH + 2 * rq), slotA, 3);
+
+  if (lid < 3) {
+    float weightSum = 0.0;
+    for (int offset = -radius[lid]; offset <= radius[lid]; ++offset) {
+      const float weight = gaussianWeight(float(offset), sigma[lid]);
+      spaSp[kSpWeightsOff + lid * kSpTaps + offset + kSpRMax] = weight;
+      weightSum += weight;
+    }
+    spaSp[kSpWeightSumsOff + lid] = weightSum;
+  }
+
+// Loops over the in-image cells of a region (flat cell index: no idle lanes per row).
+#define SPA_FOR_CELLS(REG) \
+  for (int cell = lid; cell < (REG).size.x * (REG).size.y; cell += kSpTW * kSpTH) \
+    if (spaInImage(spaRegionCell((REG), cell)))
+// Index of tap `offset` along DIR around the in-image center p of region REG.
+#define SPA_TAP(REG, CENTER, P, DIR, STEP, OFFSET) \
+  (interior ? (CENTER) + (OFFSET) * (STEP) : spaRegionIndex((REG), spaClampPixel((P) + (DIR) * (OFFSET))))
+
+  if (glare) {
+    const float mean = max(f(kFrameGlarePercent), 0.0);
+    const float stddev = max(f(kFrameGlareRoughness), 0.0) * mean;
+    const uint seed = u(kFrameIntGrainSeed);
+    SPA_FOR_CELLS(nReg) {
+      const ivec2 p = spaRegionCell(nReg, cell);
+      spaStore1(nReg, p, lognormalFromMeanStd(mean, stddev, absolutePixel(uvec2(p)), seed));
+    }
+    barrier();
+    if (rg > 0) {
+      const float norm = max(spaSpWeightSum(0), 1.0e-8);
+      SPA_FOR_CELLS(gxReg) {
+        const ivec2 p = spaRegionCell(gxReg, cell);
+        const int center = spaRegionIndex(nReg, p);
+        float value = 0.0;
+        for (int offset = -rg; offset <= rg; ++offset) {
+          value += spaWeight(0, offset) * spaSp[SPA_TAP(nReg, center, p, ivec2(1, 0), 1, offset)];
+        }
+        spaStore1(gxReg, p, value / norm);
+      }
+      barrier();
+    }
+  } else {
+    barrier();
+  }
+
+  {
+    const vec3 glareRgb = vec3(f(kFrameGlareRgbR), f(kFrameGlareRgbG), f(kFrameGlareRgbB));
+    const float norm = max(spaSpWeightSum(0), 1.0e-8);
+    SPA_FOR_CELLS(pReg) {
+      const ivec2 p = spaRegionCell(pReg, cell);
+      vec4 pixel = loadSourcePixel(uint(p.y) * params.width + uint(p.x));
+      if (glare) {
+        float glareAmount;
+        if (rg > 0) {
+          const int center = spaRegionIndex(gxReg, p);
+          float value = 0.0;
+          for (int offset = -rg; offset <= rg; ++offset) {
+            value += spaWeight(0, offset) * spaSp[SPA_TAP(gxReg, center, p, ivec2(0, 1), gxReg.size.x, offset)];
+          }
+          glareAmount = value / norm;
+        } else {
+          glareAmount = spaLoad1(nReg, p);
+        }
+        pixel.rgb += max(glareAmount, 0.0) * 0.01 * glareRgb;
+      }
+      spaStore4(pReg, p, pixel);
+    }
+    barrier();
+  }
+
+  SpaRegion finalReg = pReg;
+  if (rs > 0) {
+    const float norm = max(spaSpWeightSum(1), 1.0e-8);
+    SPA_FOR_CELLS(sxReg) {
+      const ivec2 p = spaRegionCell(sxReg, cell);
+      const int center = spaRegionIndex(pReg, p);
+      vec4 value = vec4(0.0);
+      for (int offset = -rs; offset <= rs; ++offset) {
+        const int i = SPA_TAP(pReg, center, p, ivec2(1, 0), 4, offset);
+        value += spaWeight(1, offset) * vec4(spaSp[i], spaSp[i + 1], spaSp[i + 2], spaSp[i + 3]);
+      }
+      spaStore4(sxReg, p, value / norm);
+    }
+    barrier();
+    SPA_FOR_CELLS(qReg) {
+      const ivec2 p = spaRegionCell(qReg, cell);
+      const int center = spaRegionIndex(sxReg, p);
+      vec4 value = vec4(0.0);
+      for (int offset = -rs; offset <= rs; ++offset) {
+        const int i = SPA_TAP(sxReg, center, p, ivec2(0, 1), sxReg.size.x * 4, offset);
+        value += spaWeight(1, offset) * vec4(spaSp[i], spaSp[i + 1], spaSp[i + 2], spaSp[i + 3]);
+      }
+      spaStore4(qReg, p, value / norm);
+    }
+    barrier();
+    finalReg = qReg;
+  }
+
+  if (ru > 0) {
+    const float norm = max(spaSpWeightSum(2), 1.0e-8);
+    SPA_FOR_CELLS(uxReg) {
+      const ivec2 p = spaRegionCell(uxReg, cell);
+      const int center = spaRegionIndex(finalReg, p);
+      vec3 value = vec3(0.0);
+      for (int offset = -ru; offset <= ru; ++offset) {
+        const int i = SPA_TAP(finalReg, center, p, ivec2(1, 0), 4, offset);
+        value += spaWeight(2, offset) * vec3(spaSp[i], spaSp[i + 1], spaSp[i + 2]);
+      }
+      spaStore3(uxReg, p, value / norm);
+    }
+    barrier();
+  }
+
+  const ivec2 p = tile + ivec2(tx, ty);
+  if (p.x - int(params.activeOriginX) >= int(params.activeWidth == 0u ? params.width : params.activeWidth) ||
+      p.y - int(params.activeOriginY) >= int(params.activeHeight == 0u ? params.height : params.activeHeight) ||
+      !spaInImage(p)) {
+    return;
+  }
+  vec4 pixel = spaLoad4(finalReg, p);
+  if (f(kFrameScannerUnsharpSigmaPx) > 0.0 && f(kFrameScannerUnsharpAmount) > 0.0) {
+    vec3 blurred = pixel.rgb;
+    if (ru > 0) {
+      const int center = spaRegionIndex(uxReg, p);
+      vec3 value = vec3(0.0);
+      for (int offset = -ru; offset <= ru; ++offset) {
+        const int i = SPA_TAP(uxReg, center, p, ivec2(0, 1), kSpTW * 3, offset);
+        value += spaWeight(2, offset) * vec3(spaSp[i], spaSp[i + 1], spaSp[i + 2]);
+      }
+      blurred = value / max(spaSpWeightSum(2), 1.0e-8);
+    }
+    const vec3 sourceRgb = pixel.rgb;
+    pixel.rgb = max(sourceRgb + f(kFrameScannerUnsharpAmount) * (sourceRgb - blurred), min(sourceRgb, vec3(0.0)));
+  }
+#undef SPA_FOR_CELLS
+#undef SPA_TAP
+  pixel.rgb = finalizeOutputRgb(pixel.rgb);
+  storeDestinationPixel(uint(p.y) * params.width + uint(p.x), pixel);
+}
+// SPA-EXT end
+
 void main() {
+  // SPA-EXT begin: specialised fused op (see the block above)
+  if (kSpecOperation == kOpFusedScannerPost) {
+    spaFusedScannerPost();
+    return;
+  }
+  // SPA-EXT end
   const uvec2 activeGid = gl_GlobalInvocationID.xy;
   const uint activeWidth = params.activeWidth == 0u ? params.width : params.activeWidth;
   const uint activeHeight = params.activeHeight == 0u ? params.height : params.activeHeight;
