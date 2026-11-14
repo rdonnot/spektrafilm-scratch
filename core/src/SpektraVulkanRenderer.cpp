@@ -11,6 +11,9 @@
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
+// SPA-EXT begin: Win32 external memory / semaphore types for the device I/O mode
+#  include <vulkan/vulkan_win32.h>
+// SPA-EXT end
 #elif defined(__linux__)
 #  include <dlfcn.h>
 #endif
@@ -1440,6 +1443,23 @@ struct DiffusionSettings {
   float bloomSize = 1.0f;
 };
 
+// SPA-EXT begin: physical device preference by LUID (GL interop needs the GL device)
+std::mutex gSpaPreferredLuidMutex;
+bool gSpaPreferredLuidSet = false;
+std::array<uint8_t, VK_LUID_SIZE> gSpaPreferredLuid{};
+
+bool spaPhysicalDeviceLuid(VkPhysicalDevice device, std::array<uint8_t, VK_LUID_SIZE> &luid) {
+  VkPhysicalDeviceIDProperties idProperties{};
+  idProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+  VkPhysicalDeviceProperties2 properties2{};
+  properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+  properties2.pNext = &idProperties;
+  vkGetPhysicalDeviceProperties2(device, &properties2);
+  std::memcpy(luid.data(), idProperties.deviceLUID, VK_LUID_SIZE);
+  return idProperties.deviceLUIDValid == VK_TRUE;
+}
+// SPA-EXT end
+
 struct VulkanSharedBackend {
   struct QueueSlot {
     VkQueue queue = VK_NULL_HANDLE;
@@ -1484,6 +1504,13 @@ struct VulkanSharedBackend {
   VkPipeline scannerPostPipeline = VK_NULL_HANDLE;
   VkPipeline grainPipeline = VK_NULL_HANDLE;
   uint64_t transientBudgetBytes = 0;
+  // SPA-EXT begin: device I/O capabilities of the shared device
+  bool externalMemoryWin32 = false;
+  bool externalSemaphoreWin32 = false;
+  bool luidValid = false;
+  std::array<uint8_t, VK_LUID_SIZE> luid{};
+  std::string selectionNote;
+  // SPA-EXT end
 
   explicit VulkanSharedBackend(uint32_t backendGeneration) : generation(backendGeneration) {
     initialize();
@@ -1601,6 +1628,33 @@ private:
       return false;
     }
 
+    // SPA-EXT begin: a preferred LUID (the GL device) wins over the index env var and the score
+    {
+      std::lock_guard<std::mutex> luidLock(gSpaPreferredLuidMutex);
+      if (gSpaPreferredLuidSet) {
+        for (uint32_t index = 0; index < deviceCount; ++index) {
+          std::array<uint8_t, VK_LUID_SIZE> candidateLuid{};
+          if (!spaPhysicalDeviceLuid(devices[index], candidateLuid) || candidateLuid != gSpaPreferredLuid) {
+            continue;
+          }
+          uint32_t queueFamily = 0;
+          bool dedicatedCompute = false;
+          if (!chooseComputeQueueFamily(devices[index], queueFamily, dedicatedCompute)) {
+            lastError = "The Vulkan device matching the preferred LUID has no compute queue family.";
+            return false;
+          }
+          physicalDevice = devices[index];
+          computeQueueFamily = queueFamily;
+          vkGetPhysicalDeviceProperties(physicalDevice, &physicalDeviceProperties);
+          selectionNote = "LUID match, Vulkan device index " + std::to_string(index);
+          return true;
+        }
+        lastError = "No Vulkan physical device matches the preferred (GL) device LUID.";
+        return false;
+      }
+    }
+    // SPA-EXT end
+
     if (const char *requestedIndexText = std::getenv("SPEKTRAFILM_VULKAN_DEVICE_INDEX");
         requestedIndexText && requestedIndexText[0]) {
       char *end = nullptr;
@@ -1673,6 +1727,38 @@ private:
     deviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     deviceInfo.queueCreateInfoCount = 1;
     deviceInfo.pQueueCreateInfos = &queueInfo;
+
+    // SPA-EXT begin: enable Win32 external memory/semaphore when the device has them
+    // (needed by the device I/O mode; the CPU path does not use them).
+    std::vector<const char *> spaExtensions;
+#if defined(_WIN32)
+    {
+      uint32_t extensionCount = 0;
+      vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, nullptr);
+      std::vector<VkExtensionProperties> available(extensionCount);
+      vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, available.data());
+      auto has = [&](const char *name) {
+        for (const VkExtensionProperties &extension : available) {
+          if (std::strcmp(extension.extensionName, name) == 0) {
+            return true;
+          }
+        }
+        return false;
+      };
+      if (has(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME)) {
+        spaExtensions.push_back(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+        externalMemoryWin32 = true;
+      }
+      if (has(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME)) {
+        spaExtensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
+        externalSemaphoreWin32 = true;
+      }
+    }
+#endif
+    deviceInfo.enabledExtensionCount = static_cast<uint32_t>(spaExtensions.size());
+    deviceInfo.ppEnabledExtensionNames = spaExtensions.empty() ? nullptr : spaExtensions.data();
+    luidValid = spaPhysicalDeviceLuid(physicalDevice, luid);
+    // SPA-EXT end
 
     VkResult result = vkCreateDevice(physicalDevice, &deviceInfo, nullptr, &device);
     if (result != VK_SUCCESS) {
@@ -2848,6 +2934,29 @@ struct VulkanRenderer::Impl {
   CoreFrameResources coreFrame;
   StaticFilmResources staticFilm;
   std::vector<float> hanatosSpectraData;
+  // SPA-EXT begin: device I/O mode state (not part of the transient budget: the buffers are
+  // imported by GL and must live until releaseDeviceIo()/cleanup()).
+  struct SpaExportBuffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceSize byteSize = 0;
+    VkDeviceSize allocationSize = 0;
+    bool dedicated = false;
+  };
+  SpaExportBuffer spaInput;
+  SpaExportBuffer spaOutput;
+  int32_t spaWidth = 0;
+  int32_t spaHeight = 0;
+  VkSemaphore spaInputReady = VK_NULL_HANDLE;
+  VkSemaphore spaOutputReady = VK_NULL_HANDLE;
+  bool spaDeviceIoActive = false;         // set by VulkanRenderer::renderDevice around renderCoreBootstrap
+  DeviceRenderOptions spaOptions;
+  bool spaCreateExportBuffer(VkDeviceSize byteSize, VkBufferUsageFlags usage, SpaExportBuffer &out, const char *name);
+  void spaDestroyExportBuffer(SpaExportBuffer &buffer);
+  bool spaExportMemoryHandle(const SpaExportBuffer &buffer, void *&handle);
+  bool spaExportSemaphoreHandle(VkSemaphore semaphore, void *&handle);
+  void spaDestroyDeviceIo();
+  // SPA-EXT end
   static std::mutex transientRegistryMutex;
   static std::vector<Impl *> transientRegistry;
   static uint64_t transientUseClock;
@@ -3339,6 +3448,9 @@ bool VulkanRenderer::Impl::createCorePipelines() {
 void VulkanRenderer::Impl::cleanup() {
   available = false;
   if (device != VK_NULL_HANDLE) {
+    // SPA-EXT begin: device I/O buffers + semaphores
+    spaDestroyDeviceIo();
+    // SPA-EXT end
     destroyCoreFrameResources();
     destroyCopyFrameResources();
     destroyStaticFilmResources();
@@ -5051,6 +5163,16 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     return false;
   }
   const uint32_t formatGroups = static_cast<uint32_t>((pixelCount + 255u) / 256u);
+  // SPA-EXT begin: device I/O mode uses the exported buffers instead of host staging
+  if (spaDeviceIoActive) {
+    if (spaInput.buffer == VK_NULL_HANDLE || spaOutput.buffer == VK_NULL_HANDLE ||
+        spaInput.byteSize < byteCount || spaOutput.byteSize < byteCount || destinationIsHalf ||
+        activeTileContext.enabled) {
+      lastError = "Vulkan device I/O buffers are missing or do not match the render size.";
+      return false;
+    }
+  } else {
+  // SPA-EXT end
   if (!fullFrameSourcePath &&
       !ensureUploadScratchBuffer(
         coreFrame.sourceStaging,
@@ -5078,6 +5200,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
              )) {
     return false;
   }
+  // SPA-EXT begin: end of the host-staging branch
+  }
+  // SPA-EXT end
   if (filmDensityIntermediateEnabled &&
       !ensurePrivateScratchBuffer(coreFrame.filmDensity, pixelStorageByteCount, "core film density")) {
     return false;
@@ -5172,6 +5297,11 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
 
   float autoExposureEv = 0.0f;
   const PerfClock::time_point sourceCopyStart = PerfClock::now();
+  // SPA-EXT begin: device I/O mode: no CPU copy, the caller meters auto exposure
+  if (spaDeviceIoActive) {
+    autoExposureEv = params.autoExposure ? spaOptions.autoExposureEv : 0.0f;
+  } else
+  // SPA-EXT end
   if (!fullFrameSourcePath) {
     if (!coreFrame.sourceStaging.mapped) {
       lastError = "Vulkan source staging buffer is not mapped.";
@@ -6134,6 +6264,55 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     nullptr
   );
 
+  // SPA-EXT begin: device I/O mode: acquire the exported buffers from the external (GL) owner
+  // and copy the source GPU -> GPU from the shared input buffer (replaces the staging upload).
+  if (spaDeviceIoActive) {
+    VkBufferMemoryBarrier acquire[2]{};
+    for (uint32_t index = 0; index < 2u; ++index) {
+      acquire[index].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+      acquire[index].srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+      acquire[index].dstQueueFamilyIndex = computeQueueFamily;
+      acquire[index].offset = 0;
+      acquire[index].size = VK_WHOLE_SIZE;
+    }
+    acquire[0].buffer = spaInput.buffer;
+    acquire[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    acquire[1].buffer = spaOutput.buffer;
+    acquire[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(
+      commandBuffer,
+      VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+      VK_PIPELINE_STAGE_TRANSFER_BIT,
+      0,
+      0,
+      nullptr,
+      2,
+      acquire,
+      0,
+      nullptr
+    );
+    VkBufferCopy deviceSourceRegion{};
+    deviceSourceRegion.size = pixelStorageByteCount;
+    vkCmdCopyBuffer(commandBuffer, spaInput.buffer, coreFrame.source.buffer, 1, &deviceSourceRegion);
+
+    VkMemoryBarrier deviceSourceBarrier{};
+    deviceSourceBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    deviceSourceBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    deviceSourceBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(
+      commandBuffer,
+      VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      0,
+      1,
+      &deviceSourceBarrier,
+      0,
+      nullptr,
+      0,
+      nullptr
+    );
+  } else
+  // SPA-EXT end
   if (!fullFrameSourcePath) {
     VkBufferCopy sourceUploadRegion{};
     sourceUploadRegion.size = pixelStorageByteCount;
@@ -6606,6 +6785,55 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
 
   VkPipelineStageFlags hostBarrierSourceStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
   VkAccessFlags hostBarrierSourceAccess = VK_ACCESS_TRANSFER_WRITE_BIT;
+  // SPA-EXT begin: device I/O mode: copy the float result GPU -> GPU into the shared output
+  // buffer, then release both exported buffers to the external (GL) owner.
+  if (spaDeviceIoActive) {
+    VkMemoryBarrier deviceOutputBarrier{};
+    deviceOutputBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    deviceOutputBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    deviceOutputBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(
+      commandBuffer,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      VK_PIPELINE_STAGE_TRANSFER_BIT,
+      0,
+      1,
+      &deviceOutputBarrier,
+      0,
+      nullptr,
+      0,
+      nullptr
+    );
+    VkBufferCopy deviceOutputRegion{};
+    deviceOutputRegion.size = pixelStorageByteCount;
+    vkCmdCopyBuffer(commandBuffer, coreFrame.destination.buffer, spaOutput.buffer, 1, &deviceOutputRegion);
+
+    VkBufferMemoryBarrier release[2]{};
+    for (uint32_t index = 0; index < 2u; ++index) {
+      release[index].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+      release[index].srcQueueFamilyIndex = computeQueueFamily;
+      release[index].dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+      release[index].offset = 0;
+      release[index].size = VK_WHOLE_SIZE;
+    }
+    release[0].buffer = spaOutput.buffer;
+    release[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    release[1].buffer = spaInput.buffer;
+    release[1].srcAccessMask = 0;
+    vkCmdPipelineBarrier(
+      commandBuffer,
+      VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+      0,
+      0,
+      nullptr,
+      2,
+      release,
+      0,
+      nullptr
+    );
+  } else
+  // SPA-EXT end
   if (destinationFormatConvert) {
     VkMemoryBarrier destinationConvertInputBarrier{};
     destinationConvertInputBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -6722,6 +6950,18 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
   submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
   submitInfo.commandBufferCount = 1;
   submitInfo.pCommandBuffers = &commandBuffer;
+  // SPA-EXT begin: device I/O mode: optional cross-API semaphores (GL -> Vulkan, Vulkan -> GL)
+  const VkPipelineStageFlags spaWaitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+  if (spaDeviceIoActive && spaOptions.waitInputReady && spaInputReady != VK_NULL_HANDLE) {
+    submitInfo.waitSemaphoreCount = 1;
+    submitInfo.pWaitSemaphores = &spaInputReady;
+    submitInfo.pWaitDstStageMask = &spaWaitStage;
+  }
+  if (spaDeviceIoActive && spaOptions.signalOutputReady && spaOutputReady != VK_NULL_HANDLE) {
+    submitInfo.signalSemaphoreCount = 1;
+    submitInfo.pSignalSemaphores = &spaOutputReady;
+  }
+  // SPA-EXT end
   const PerfClock::time_point commandStart = PerfClock::now();
   diagnostics.cpuSetupMs = std::max(0.0, elapsedMilliseconds(setupStart, commandStart) - diagnostics.sourceCopyMs);
   result = backend ? backend->submit(queueIndex, submitInfo, fence) : VK_ERROR_INITIALIZATION_FAILED;
@@ -6738,6 +6978,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
   diagnostics.commandBufferMs = elapsedMilliseconds(commandStart, commandEnd);
 
   const PerfClock::time_point outputCopyStart = PerfClock::now();
+  // SPA-EXT begin: device I/O mode: no CPU readback (the result is in the shared output buffer)
+  if (!spaDeviceIoActive) {
+  // SPA-EXT end
   ScratchBuffer &readbackStaging = destinationIsHalf ? coreFrame.destinationHalfStaging : coreFrame.destinationStaging;
   const VkDeviceSize readbackByteCount = destinationIsHalf ? halfByteCount : byteCount;
   if (!readbackStaging.mapped) {
@@ -6758,6 +7001,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     lastError = "The requested render window does not fit inside the Vulkan destination image view.";
     return false;
   }
+  // SPA-EXT begin: end of the CPU readback branch
+  }
+  // SPA-EXT end
   const PerfClock::time_point outputCopyEnd = PerfClock::now();
   diagnostics.outputCopyMs = elapsedMilliseconds(outputCopyStart, outputCopyEnd);
 
@@ -7761,6 +8007,392 @@ bool VulkanRenderer::Impl::renderTiledBootstrap(
   updateSharedDiagnostics();
   return true;
 }
+
+// SPA-EXT begin: device I/O mode implementation (exported buffers/semaphores, renderDevice,
+// LUID preference, auto-exposure metering entry points).
+bool VulkanRenderer::Impl::spaCreateExportBuffer(
+  VkDeviceSize byteSize,
+  VkBufferUsageFlags usage,
+  SpaExportBuffer &out,
+  const char *name
+) {
+#if defined(_WIN32)
+  if (!backend || !backend->externalMemoryWin32) {
+    lastError = "The Vulkan device does not support VK_KHR_external_memory_win32.";
+    return false;
+  }
+  const VkExternalMemoryHandleTypeFlagBits handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+
+  VkPhysicalDeviceExternalBufferInfo externalInfo{};
+  externalInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
+  externalInfo.usage = usage;
+  externalInfo.handleType = handleType;
+  VkExternalBufferProperties externalProperties{};
+  externalProperties.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+  vkGetPhysicalDeviceExternalBufferProperties(physicalDevice, &externalInfo, &externalProperties);
+  const VkExternalMemoryFeatureFlags features = externalProperties.externalMemoryProperties.externalMemoryFeatures;
+  if ((features & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) == 0u) {
+    lastError = std::string("Vulkan buffer ") + name + " cannot be exported as an OPAQUE_WIN32 handle.";
+    return false;
+  }
+
+  VkExternalMemoryBufferCreateInfo externalBufferInfo{};
+  externalBufferInfo.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+  externalBufferInfo.handleTypes = handleType;
+  VkBufferCreateInfo bufferInfo{};
+  bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  bufferInfo.pNext = &externalBufferInfo;
+  bufferInfo.size = byteSize;
+  bufferInfo.usage = usage;
+  bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  SpaExportBuffer created{};
+  VkResult result = vkCreateBuffer(device, &bufferInfo, nullptr, &created.buffer);
+  if (result != VK_SUCCESS) {
+    lastError = vkError("vkCreateBuffer(export)", result);
+    return false;
+  }
+
+  VkMemoryDedicatedRequirements dedicatedRequirements{};
+  dedicatedRequirements.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+  VkMemoryRequirements2 requirements{};
+  requirements.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+  requirements.pNext = &dedicatedRequirements;
+  VkBufferMemoryRequirementsInfo2 requirementsInfo{};
+  requirementsInfo.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2;
+  requirementsInfo.buffer = created.buffer;
+  vkGetBufferMemoryRequirements2(device, &requirementsInfo, &requirements);
+  created.dedicated = (features & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0u ||
+                      dedicatedRequirements.requiresDedicatedAllocation == VK_TRUE ||
+                      dedicatedRequirements.prefersDedicatedAllocation == VK_TRUE;
+
+  const uint32_t memoryTypeIndex = findMemoryTypeIndex(
+    physicalDevice,
+    requirements.memoryRequirements.memoryTypeBits,
+    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+  );
+  if (memoryTypeIndex == std::numeric_limits<uint32_t>::max()) {
+    vkDestroyBuffer(device, created.buffer, nullptr);
+    lastError = std::string("No device-local Vulkan memory type for exported buffer ") + name + ".";
+    return false;
+  }
+
+  VkMemoryDedicatedAllocateInfo dedicatedInfo{};
+  dedicatedInfo.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+  dedicatedInfo.buffer = created.buffer;
+  VkExportMemoryAllocateInfo exportInfo{};
+  exportInfo.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+  exportInfo.pNext = created.dedicated ? &dedicatedInfo : nullptr;
+  exportInfo.handleTypes = handleType;
+  VkMemoryAllocateInfo allocationInfo{};
+  allocationInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+  allocationInfo.pNext = &exportInfo;
+  allocationInfo.allocationSize = requirements.memoryRequirements.size;
+  allocationInfo.memoryTypeIndex = memoryTypeIndex;
+  result = vkAllocateMemory(device, &allocationInfo, nullptr, &created.memory);
+  if (result != VK_SUCCESS) {
+    vkDestroyBuffer(device, created.buffer, nullptr);
+    lastError = vkError("vkAllocateMemory(export)", result);
+    return false;
+  }
+  result = vkBindBufferMemory(device, created.buffer, created.memory, 0);
+  if (result != VK_SUCCESS) {
+    vkDestroyBuffer(device, created.buffer, nullptr);
+    vkFreeMemory(device, created.memory, nullptr);
+    lastError = vkError("vkBindBufferMemory(export)", result);
+    return false;
+  }
+  created.byteSize = byteSize;
+  created.allocationSize = requirements.memoryRequirements.size;
+  out = created;
+  return true;
+#else
+  (void)byteSize;
+  (void)usage;
+  (void)out;
+  (void)name;
+  lastError = "Vulkan device I/O mode is only implemented on Windows.";
+  return false;
+#endif
+}
+
+void VulkanRenderer::Impl::spaDestroyExportBuffer(SpaExportBuffer &buffer) {
+  if (device != VK_NULL_HANDLE) {
+    if (buffer.buffer != VK_NULL_HANDLE) {
+      vkDestroyBuffer(device, buffer.buffer, nullptr);
+    }
+    if (buffer.memory != VK_NULL_HANDLE) {
+      vkFreeMemory(device, buffer.memory, nullptr);
+    }
+  }
+  buffer = {};
+}
+
+bool VulkanRenderer::Impl::spaExportMemoryHandle(const SpaExportBuffer &buffer, void *&handle) {
+  handle = nullptr;
+#if defined(_WIN32)
+  auto getHandle = reinterpret_cast<PFN_vkGetMemoryWin32HandleKHR>(
+    vkGetDeviceProcAddr(device, "vkGetMemoryWin32HandleKHR"));
+  if (!getHandle) {
+    lastError = "vkGetMemoryWin32HandleKHR is unavailable.";
+    return false;
+  }
+  VkMemoryGetWin32HandleInfoKHR info{};
+  info.sType = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR;
+  info.memory = buffer.memory;
+  info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+  HANDLE win32Handle = nullptr;
+  const VkResult result = getHandle(device, &info, &win32Handle);
+  if (result != VK_SUCCESS || !win32Handle) {
+    lastError = vkError("vkGetMemoryWin32HandleKHR", result);
+    return false;
+  }
+  handle = win32Handle;
+  return true;
+#else
+  (void)buffer;
+  lastError = "Vulkan device I/O mode is only implemented on Windows.";
+  return false;
+#endif
+}
+
+bool VulkanRenderer::Impl::spaExportSemaphoreHandle(VkSemaphore semaphore, void *&handle) {
+  handle = nullptr;
+#if defined(_WIN32)
+  auto getHandle = reinterpret_cast<PFN_vkGetSemaphoreWin32HandleKHR>(
+    vkGetDeviceProcAddr(device, "vkGetSemaphoreWin32HandleKHR"));
+  if (!getHandle) {
+    lastError = "vkGetSemaphoreWin32HandleKHR is unavailable.";
+    return false;
+  }
+  VkSemaphoreGetWin32HandleInfoKHR info{};
+  info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR;
+  info.semaphore = semaphore;
+  info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+  HANDLE win32Handle = nullptr;
+  const VkResult result = getHandle(device, &info, &win32Handle);
+  if (result != VK_SUCCESS || !win32Handle) {
+    lastError = vkError("vkGetSemaphoreWin32HandleKHR", result);
+    return false;
+  }
+  handle = win32Handle;
+  return true;
+#else
+  (void)semaphore;
+  lastError = "Vulkan device I/O mode is only implemented on Windows.";
+  return false;
+#endif
+}
+
+// Every renderCoreBootstrap() waits for its fence before returning, so no queue work of this
+// renderer references these objects here. The caller must have finished its GL work on them.
+void VulkanRenderer::Impl::spaDestroyDeviceIo() {
+  spaDestroyExportBuffer(spaInput);
+  spaDestroyExportBuffer(spaOutput);
+  if (device != VK_NULL_HANDLE) {
+    if (spaInputReady != VK_NULL_HANDLE) {
+      vkDestroySemaphore(device, spaInputReady, nullptr);
+    }
+    if (spaOutputReady != VK_NULL_HANDLE) {
+      vkDestroySemaphore(device, spaOutputReady, nullptr);
+    }
+  }
+  spaInputReady = VK_NULL_HANDLE;
+  spaOutputReady = VK_NULL_HANDLE;
+  spaWidth = 0;
+  spaHeight = 0;
+}
+
+void setPreferredVulkanDeviceLuid(const uint8_t *luid8) {
+  std::lock_guard<std::mutex> lock(gSpaPreferredLuidMutex);
+  gSpaPreferredLuidSet = luid8 != nullptr;
+  if (luid8) {
+    std::memcpy(gSpaPreferredLuid.data(), luid8, VK_LUID_SIZE);
+  }
+}
+
+void autoExposurePreviewSize(int32_t width, int32_t height, int32_t &previewWidth, int32_t &previewHeight) {
+  autoExposurePreviewShape(width, height, previewWidth, previewHeight);
+}
+
+float measureAutoExposureEvRgba(const float *rgba, int32_t width, int32_t height, const RenderParams &params) {
+  return measureAutoExposureEv(rgba, width, height, params);
+}
+
+bool VulkanRenderer::ensureDeviceIoBuffers(int32_t width, int32_t height, DeviceIoBuffers &buffers, bool &created) {
+  created = false;
+  buffers = {};
+  if (!impl_ || !impl_->available) {
+    lastRenderError_ = "Vulkan is not available on this system.";
+    return false;
+  }
+  std::lock_guard<std::recursive_mutex> lock(impl_->renderMutex);
+  Impl &impl = *impl_;
+  if (width <= 0 || height <= 0) {
+    lastRenderError_ = "Device I/O buffers need a positive size.";
+    return false;
+  }
+  const VkDeviceSize byteSize =
+    static_cast<VkDeviceSize>(width) * static_cast<VkDeviceSize>(height) * 4u * sizeof(float);
+  buffers.width = width;
+  buffers.height = height;
+  if (impl.spaInput.buffer == VK_NULL_HANDLE || impl.spaOutput.buffer == VK_NULL_HANDLE ||
+      impl.spaWidth != width || impl.spaHeight != height) {
+    impl.spaDestroyExportBuffer(impl.spaInput);
+    impl.spaDestroyExportBuffer(impl.spaOutput);
+    impl.spaWidth = 0;
+    impl.spaHeight = 0;
+    const VkBufferUsageFlags usage =
+      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (!impl.spaCreateExportBuffer(byteSize, usage, impl.spaInput, "device input") ||
+        !impl.spaCreateExportBuffer(byteSize, usage, impl.spaOutput, "device output")) {
+      impl.spaDestroyExportBuffer(impl.spaInput);
+      impl.spaDestroyExportBuffer(impl.spaOutput);
+      lastRenderError_ = impl.lastError;
+      return false;
+    }
+    void *inputHandle = nullptr;
+    void *outputHandle = nullptr;
+    if (!impl.spaExportMemoryHandle(impl.spaInput, inputHandle) ||
+        !impl.spaExportMemoryHandle(impl.spaOutput, outputHandle)) {
+#if defined(_WIN32)
+      if (inputHandle) {
+        CloseHandle(static_cast<HANDLE>(inputHandle));
+      }
+#endif
+      impl.spaDestroyExportBuffer(impl.spaInput);
+      impl.spaDestroyExportBuffer(impl.spaOutput);
+      lastRenderError_ = impl.lastError;
+      return false;
+    }
+    impl.spaWidth = width;
+    impl.spaHeight = height;
+    buffers.input.win32Handle = inputHandle;
+    buffers.output.win32Handle = outputHandle;
+    created = true;
+  }
+  buffers.input.allocationSize = impl.spaInput.allocationSize;
+  buffers.input.byteSize = impl.spaInput.byteSize;
+  buffers.input.dedicated = impl.spaInput.dedicated;
+  buffers.output.allocationSize = impl.spaOutput.allocationSize;
+  buffers.output.byteSize = impl.spaOutput.byteSize;
+  buffers.output.dedicated = impl.spaOutput.dedicated;
+  lastRenderError_.clear();
+  return true;
+}
+
+bool VulkanRenderer::createDeviceIoSemaphores(DeviceIoSemaphores &semaphores) {
+  semaphores = {};
+  if (!impl_ || !impl_->available) {
+    lastRenderError_ = "Vulkan is not available on this system.";
+    return false;
+  }
+  std::lock_guard<std::recursive_mutex> lock(impl_->renderMutex);
+  Impl &impl = *impl_;
+#if defined(_WIN32)
+  if (!impl.backend || !impl.backend->externalSemaphoreWin32) {
+    lastRenderError_ = "The Vulkan device does not support VK_KHR_external_semaphore_win32.";
+    return false;
+  }
+  for (VkSemaphore *slot : {&impl.spaInputReady, &impl.spaOutputReady}) {
+    if (*slot != VK_NULL_HANDLE) {
+      continue;
+    }
+    VkExportSemaphoreCreateInfo exportInfo{};
+    exportInfo.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
+    exportInfo.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+    VkSemaphoreCreateInfo createInfo{};
+    createInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    createInfo.pNext = &exportInfo;
+    const VkResult result = vkCreateSemaphore(impl.device, &createInfo, nullptr, slot);
+    if (result != VK_SUCCESS) {
+      lastRenderError_ = vkError("vkCreateSemaphore(export)", result);
+      return false;
+    }
+  }
+  if (!impl.spaExportSemaphoreHandle(impl.spaInputReady, semaphores.inputReadyWin32Handle) ||
+      !impl.spaExportSemaphoreHandle(impl.spaOutputReady, semaphores.outputReadyWin32Handle)) {
+    if (semaphores.inputReadyWin32Handle) {
+      CloseHandle(static_cast<HANDLE>(semaphores.inputReadyWin32Handle));
+      semaphores.inputReadyWin32Handle = nullptr;
+    }
+    lastRenderError_ = impl.lastError;
+    return false;
+  }
+  lastRenderError_.clear();
+  return true;
+#else
+  lastRenderError_ = "Vulkan device I/O mode is only implemented on Windows.";
+  return false;
+#endif
+}
+
+void VulkanRenderer::releaseDeviceIo() {
+  if (!impl_) {
+    return;
+  }
+  std::lock_guard<std::recursive_mutex> lock(impl_->renderMutex);
+  impl_->spaDestroyDeviceIo();
+}
+
+bool VulkanRenderer::renderDevice(const RenderParams &params, double time, const DeviceRenderOptions &options) {
+  if (!impl_ || !impl_->available) {
+    lastRenderError_ = impl_ && !impl_->lastError.empty() ? impl_->lastError : "Vulkan is not available on this system.";
+    return false;
+  }
+  bool ok = false;
+  {
+    std::lock_guard<std::recursive_mutex> lock(impl_->renderMutex);
+    Impl &impl = *impl_;
+    const int32_t width = impl.spaWidth;
+    const int32_t height = impl.spaHeight;
+    if (width <= 0 || height <= 0 || impl.spaInput.buffer == VK_NULL_HANDLE) {
+      impl.lastError = "renderDevice() needs ensureDeviceIoBuffers() first.";
+    } else {
+      ImageView source{};
+      source.width = width;
+      source.height = height;
+      source.rowBytes = width * 16;
+      MutableImageView destination{};
+      destination.width = width;
+      destination.height = height;
+      destination.rowBytes = width * 16;
+      const RenderWindow window{0, 0, width, height};
+      RenderParams deviceParams = params;
+      deviceParams.gpuRenderTiling = GpuRenderTilingMode::LegacyFullFrame;
+      impl.spaOptions = options;
+      impl.spaDeviceIoActive = true;
+      ok = impl.renderCoreBootstrap(source, destination, window, deviceParams, time);
+      impl.spaDeviceIoActive = false;
+    }
+    lastRenderDiagnostics_ = impl.diagnostics;
+    lastRenderError_ = ok ? std::string() : impl.lastError;
+  }
+  if (!ok && isDeviceLostError(lastRenderError_)) {
+    impl_->markBackendLost();
+    lastRenderError_ += " Recreated the shared Vulkan backend; device I/O buffers must be re-imported.";
+    impl_.reset();
+    impl_ = std::make_unique<Impl>();
+  }
+  return ok;
+}
+
+bool VulkanRenderer::deviceIdentity(uint8_t luid8[8], bool &luidValid, std::string &name) const {
+  luidValid = false;
+  name.clear();
+  if (!impl_ || !impl_->backend) {
+    return false;
+  }
+  const VulkanSharedBackend &backend = *impl_->backend;
+  luidValid = backend.luidValid;
+  std::memcpy(luid8, backend.luid.data(), VK_LUID_SIZE);
+  name = backend.physicalDeviceProperties.deviceName;
+  name += backend.selectionNote.empty() ? " (default selection)" : " (" + backend.selectionNote + ")";
+  if (!backend.externalMemoryWin32) {
+    name += " [no external memory]";
+  }
+  return true;
+}
+// SPA-EXT end
 
 VulkanRenderer::VulkanRenderer() : impl_(std::make_unique<Impl>()) {}
 
