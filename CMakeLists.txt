@@ -90,6 +90,61 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/tests/BridgeHarness.cpp")
     spektra_copy_resources(SpektraBridgeHarness)
 endif()
 
+# ---- Quality gate: current core vs golden references from the frozen baseline ----
+# core_baseline/ is a frozen copy of core/src + core/shaders taken before the GPU
+# optimisation work (docs/QUALITY_GATE.md). It defines the same spektrafilm::VulkanRenderer,
+# so it lives in its own executable, with its own shaders, in <build>/<config>/baseline/.
+set(BASELINE_DIR "${CMAKE_SOURCE_DIR}/core_baseline")
+if(EXISTS "${BASELINE_DIR}/src/SpektraVulkanRenderer.cpp" AND EXISTS "${CMAKE_SOURCE_DIR}/tests/ReferenceDump.cpp")
+    file(GLOB SPEKTRA_BASELINE_SHADER_SOURCES CONFIGURE_DEPENDS "${BASELINE_DIR}/shaders/vulkan/*.comp")
+    set(SPEKTRA_BASELINE_SPV_FILES)
+    foreach(src IN LISTS SPEKTRA_BASELINE_SHADER_SOURCES)
+        get_filename_component(name "${src}" NAME)
+        set(spv "${CMAKE_BINARY_DIR}/shaders_baseline/${name}.spv")
+        add_custom_command(
+            OUTPUT "${spv}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/shaders_baseline"
+            COMMAND "${GLSLC_EXECUTABLE}" -fshader-stage=compute "${src}" -o "${spv}"
+            DEPENDS "${src}"
+            VERBATIM)
+        list(APPEND SPEKTRA_BASELINE_SPV_FILES "${spv}")
+    endforeach()
+    add_custom_target(SpektraShadersBaseline DEPENDS ${SPEKTRA_BASELINE_SPV_FILES})
+
+    add_library(SpektraCoreBaseline STATIC
+        "${BASELINE_DIR}/src/SpektraVulkanRenderer.cpp"
+        "${CORE_DIR}/generated/SpektraGeneratedProfileCurves.cpp")
+    target_include_directories(SpektraCoreBaseline BEFORE PUBLIC "${BASELINE_DIR}/src" "${CORE_DIR}/generated")
+    target_compile_definitions(SpektraCoreBaseline PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(SpektraCoreBaseline PUBLIC Vulkan::Vulkan)
+    if(MSVC)
+        target_compile_options(SpektraCoreBaseline PRIVATE /O2 /bigobj /W3)
+    endif()
+    add_dependencies(SpektraCoreBaseline SpektraShadersBaseline)
+
+    add_executable(SpektraReferenceDump tests/ReferenceDump.cpp)
+    target_link_libraries(SpektraReferenceDump PRIVATE SpektraCoreBaseline)
+    target_include_directories(SpektraReferenceDump PRIVATE "${CMAKE_SOURCE_DIR}/tests")
+    target_compile_definitions(SpektraReferenceDump PRIVATE SPEKTRA_BUILD_DIR="${CMAKE_BINARY_DIR}")
+    set_target_properties(SpektraReferenceDump PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/baseline"
+        RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/Release/baseline"
+        RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_BINARY_DIR}/RelWithDebInfo/baseline")
+    add_custom_command(TARGET SpektraReferenceDump POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:SpektraReferenceDump>/shaders"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${SPEKTRA_BASELINE_SPV_FILES} "$<TARGET_FILE_DIR:SpektraReferenceDump>/shaders"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${SPEKTRA_DATA_FILES} "$<TARGET_FILE_DIR:SpektraReferenceDump>"
+        VERBATIM)
+endif()
+
+if(EXISTS "${CMAKE_SOURCE_DIR}/tests/QualityGate.cpp")
+    add_executable(SpektraQualityGate tests/QualityGate.cpp)
+    target_link_libraries(SpektraQualityGate PRIVATE SpektraBridge)
+    target_include_directories(SpektraQualityGate PRIVATE "${CMAKE_SOURCE_DIR}/tests")
+    target_compile_definitions(SpektraQualityGate PRIVATE SPEKTRA_BUILD_DIR="${CMAKE_BINARY_DIR}")
+    spektra_copy_resources(SpektraQualityGate)
+endif()
+
 # ---- Control/parameter check against a fake SCRATCH Ctrl suite (no GPU) -----
 if(EXISTS "${CMAKE_SOURCE_DIR}/src/SpaParams.cpp" AND EXISTS "${CMAKE_SOURCE_DIR}/tests/ParamsCheck.cpp")
     add_executable(SpektraParamsCheck tests/ParamsCheck.cpp src/SpaParams.cpp)

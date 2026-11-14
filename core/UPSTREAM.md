@@ -116,6 +116,14 @@ next pass.
 Not profiled: the tiled path's halation-boost milestone (separate command buffer) and
 `renderCopyValidation`.
 
+## Frozen baseline (`core_baseline/`)
+
+`core_baseline/src` and `core_baseline/shaders` are a copy of `core/src` and `core/shaders`
+taken on 2026-11-14 right after the profiler patch (upstream `95950a6` + device I/O + GPU
+profiler, no render change), before any optimisation. It builds the separate
+`SpektraReferenceDump` tool that writes the golden references for the quality gate
+(`docs/QUALITY_GATE.md`). Never edit it; `core/generated/` is shared (not copied).
+
 ### Not touched, on purpose
 
 - The tiled path (`renderTiledBootstrap`) and its halation-boost milestone
