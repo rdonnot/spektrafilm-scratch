@@ -745,6 +745,11 @@ float grainSynthesisLayerFromDensity(uvec3 gid, uint baseSeed) {
 
 vec3 resolveGrainSynthesisDensity(uint index) {
   vec3 density = vec3(0.0);
+  // SPA-EXT begin: grain optimisation: op 17 already summed max(layer, 0) in layer order (frame int 31)
+  if (u(31u) != 0u) {
+    density = loadDestinationPixel(index).rgb;
+  } else
+  // SPA-EXT end
   if (u(kFrameIntGrainSynthesisLayered) == 0u) {
     density = vec3(
 // SPA-EXT begin: step 0 planar layer index
@@ -1517,6 +1522,8 @@ void densityTile(bool copyOnly) {
 // x part of the cell seed. Every value (sample points, cell ranges, distances, seeds, grains) is the
 // same expression as in the original, so the output is identical.
 const uint kOpSynthesisLayersFast = 17u;
+// 1: op 17 accumulates the layer sum in the density buffer (no 9-component layer buffer)
+const uint kFrameIntGrainSynthesisAccumulate = 31u;
 const uint kSynthesisBatch = 64u;
 
 // one-pixel cache of the cell density (per invocation, private globals)
@@ -1789,7 +1796,17 @@ void main() {
       return;
     }
     const uint index = pixel.y * params.width + pixel.x;
-    grainLayerA[layerIndex(index, pixel.z)] = synthesisLayerFast(pixel, u(kFrameIntGrainSeed) ^ u(kFrameIntGrainFrameSeed));
+    const float value = synthesisLayerFast(pixel, u(kFrameIntGrainSeed) ^ u(kFrameIntGrainFrameSeed));
+    if (u(kFrameIntGrainSynthesisAccumulate) != 0u) {
+      // no layer buffer: the sum over layers of max(layer, 0) that op 12 forms, accumulated in the
+      // density buffer in layer order (one dispatch per layer, barrier between): 0 + a + b + c
+      const uint layer = pixel.z / 3u;
+      const uint channel = pixel.z - layer * 3u;
+      const float positive = max(value, 0.0);
+      destinationPixels[index][int(channel)] = layer == 0u ? 0.0 + positive : destinationPixels[index][int(channel)] + positive;
+    } else {
+      grainLayerA[layerIndex(index, pixel.z)] = value;
+    }
     return;
   }
   if (params.operation == kOpDensityTile) {

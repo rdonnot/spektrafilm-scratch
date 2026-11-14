@@ -1331,8 +1331,8 @@ static_assert(sizeof(VulkanDiffusionInfo) == 16u);
 static_assert(sizeof(VulkanDiffusionComponent) == 16u);
 
 constexpr uint32_t kCoreFrameFloatCount = 105u;
-// SPA-EXT begin: grain optimisation frame ints 29 (micro mode), 30 (layer tile radius)
-constexpr uint32_t kCoreFrameIntCount = 31u;
+// SPA-EXT begin: grain optimisation frame ints 29 (micro mode), 30 (layer tile radius), 31 (synthesis accumulate)
+constexpr uint32_t kCoreFrameIntCount = 32u;
 // SPA-EXT end
 constexpr uint32_t kCoreHalationSetCount = 13u;
 constexpr uint32_t kCoreDiffusionSetCount = 3u;
@@ -2228,6 +2228,7 @@ struct SpaGrainPlan {
   bool needLayerA = true;
   bool needLayerB = true;
   uint32_t synthesisUnionMask = 0u;  // op 17 components computed with the shared-cells path
+  bool synthesisAccumulate = false;  // op 17 sums the layers into grainDensityA (no grainLayerA)
 };
 
 // Per component of op 17: shared cells (union) when that is cheaper than the per-sample loop.
@@ -2367,7 +2368,9 @@ SpaGrainPlan spaMakeGrainPlan(
   const int finalRadius = std::max(std::min(static_cast<int>(std::ceil(3.0f * finalSigma)), 64), 0);
   plan.densityTile = blurRecurrence && (!finalActive || finalRadius <= static_cast<int>(kSpaGrainDensityTileMaxRadius));
 
-  plan.needLayerA = !plan.fused;
+  // grain synthesis without the dye-cloud blur: op 17 accumulates, op 12 reads the sum
+  plan.synthesisAccumulate = synthesis && plan.layerBlurSkip;
+  plan.needLayerA = !plan.fused && !plan.synthesisAccumulate;
   plan.needLayerB = !plan.fused && !plan.layerBlurSkip;
   plan.synthesisUnionMask = synthesis ? spaSynthesisUnionMask(params) : 0u;
   // SPEKTRAFILM_VULKAN_GRAIN_SYNTHESIS_UNION_MASK=<bits>: force the op 17 path per component (A/B, timing)
@@ -6015,6 +6018,7 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     // SPA-EXT begin: grain optimisation frame ints
     frameInts[kSpaFrameIntGrainMicroMode] = spaGrain.microMode;
     frameInts[kSpaFrameIntGrainLayerTileRadius] = spaGrain.layerTileRadius;
+    frameInts[31] = spaGrain.synthesisAccumulate ? 1u : 0u;
     // SPA-EXT end
 
     if (!coreFrame.frameFloats.mapped || !coreFrame.frameInts.mapped) {
@@ -7342,24 +7346,31 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
               ? 1u
               : static_cast<uint32_t>(std::clamp(std::floor(spaTargetMs / std::max(spaPhaseMs, 1.0e-3)), 1.0, static_cast<double>(spaPhases - phase)));
             {
-              // one dispatch per path over phases phase .. phase + count - 1
+              // one dispatch per path over phases phase .. phase + count - 1; when accumulating, one
+              // per layer and path, the layers in order with a barrier between
               const uint32_t perPhase = (spaTiles - phase + spaPhases - 1u) / spaPhases;
               const uint32_t groups = perPhase * count;
               const uint32_t groupsX = std::min(groups, 4096u);
               const uint32_t groupsY = (groups + 4095u) / 4096u;
               const uint32_t pad2 = (spaPhases << 16u) | phase;
-              if ((all & ~unionMask) != 0u) {
-                // no barrier between the two: they write different components
-                dispatchGrainSpa(
-                  grainSynthesisSamplePipeline, coreFrame.grainDescriptorSets[1], kGrainSpaOpSynthesisLayersFast,
-                  (count << 9u) | (all & ~unionMask), depth, unionMask == 0u, pad2, groupsX, groupsY
-                );
-              }
-              if (unionMask != 0u) {
-                dispatchGrainSpa(
-                  grainSynthesisUnionPipeline, coreFrame.grainDescriptorSets[1], kGrainSpaOpSynthesisLayersFast,
-                  (count << 9u) | unionMask, depth, true, pad2, groupsX, groupsY
-                );
+              const uint32_t steps = spaGrain.synthesisAccumulate ? depth / 3u : 1u;
+              for (uint32_t step = 0u; step < steps; ++step) {
+                const uint32_t stepMask = spaGrain.synthesisAccumulate ? (7u << (3u * step)) : all;
+                const uint32_t sampleMask = all & ~unionMask & stepMask;
+                const uint32_t shareMask = unionMask & stepMask;
+                if (sampleMask != 0u) {
+                  // no barrier between the two paths: they write different components
+                  dispatchGrainSpa(
+                    grainSynthesisSamplePipeline, coreFrame.grainDescriptorSets[1], kGrainSpaOpSynthesisLayersFast,
+                    (count << 9u) | sampleMask, depth, shareMask == 0u, pad2, groupsX, groupsY
+                  );
+                }
+                if (shareMask != 0u) {
+                  dispatchGrainSpa(
+                    grainSynthesisUnionPipeline, coreFrame.grainDescriptorSets[1], kGrainSpaOpSynthesisLayersFast,
+                    (count << 9u) | shareMask, depth, true, pad2, groupsX, groupsY
+                  );
+                }
               }
             }
             if (!spaSubmitAndContinue(spaChunkMs)) {

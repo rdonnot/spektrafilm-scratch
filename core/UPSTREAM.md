@@ -206,7 +206,8 @@ The legacy multi-pass grain chain stays selectable with `SPEKTRAFILM_VULKAN_GRAI
   cache of the cell density in private globals), `synthesisCellSeedFromX`, `synthesisSamplePoint`,
   `synthesisIndicatorCached`, `synthesisLayerFast` with specialisation constant 1
   (`kSynthesisPathMode`: 0 per-sample loop, 1 shared cells); op 17 is handled at the top of
-  `main()` (interleaved row bands: `_pad2` = stride << 16 | phase, `_pad1` = component mask).
+  `main()` (32x8 tiles in interleaved phases: `_pad2` = stride << 16 | first phase, `_pad1` =
+  phase count << 9 | component mask).
   Same output as op 11 (every sample point, cell range, distance test, seed and grain is the same
   expression; the coverage is an "any", so the cell order does not matter).
   Note: with both paths live in one pipeline (a runtime switch) the NVIDIA 595.79 driver computed
@@ -224,10 +225,16 @@ The legacy multi-pass grain chain stays selectable with `SPEKTRAFILM_VULKAN_GRAI
    overrides it.
 10. Grain synthesis dispatch (in the step 1 branch): op 17 instead of op 11 (depth 3 when not
     layered) and the TDR guard: the command buffer recorded so far is submitted (fence wait), then
-    op 17 runs over P interleaved row phases (bands of 8 rows; the first submit is one phase of ~64K
-    pixels at 48 samples), several phases per submit sized from the slowest phase measured so far
+    op 17 runs over P interleaved phases of the 32x8 tiles (the first submit is one phase of ~16K
+    pixels at 48 samples), several phases per submit (one dispatch per path) sized from the
+    slowest phase measured so far
     for `SPEKTRAFILM_VULKAN_GRAIN_SYNTHESIS_CHUNK_MS` (default 100 ms), each submit followed by a
     fence wait, then the command buffer is reset and recording goes on. `spaGrainInputWaitDone`:
     the device I/O input semaphore is waited on by the first of these submits, and the final
     submit (device I/O block 12) skips it then. `SPEKTRAFILM_VULKAN_GRAIN_LOG=1` prints the number
     of submits and the longest one.
+- Step 6b: when the dye-cloud blur is skipped, op 17 accumulates `max(layer, 0)` per channel into
+  the density buffer in layer order (frame int 31, `kFrameIntGrainSynthesisAccumulate`; one
+  dispatch per layer, barrier between) and op 12 (`resolveGrainSynthesisDensity`) reads that sum,
+  so grain synthesis needs no 9-component layer buffer either (renderer: `kCoreFrameIntCount` 32,
+  `SpaGrainPlan::synthesisAccumulate`, frame int 31, per-layer dispatch loop).
