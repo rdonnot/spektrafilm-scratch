@@ -161,8 +161,12 @@ reference look (gate: `camera_diffusion`, `print_diffusion`, `dir` cases). Block
      in the destination), the last Y pass adds the bilinear level sums (the legacy upsample is
      linear) and resolves; the camera raw-to-log pass is fused into it when halation is off;
    - DIR: X pass computes the correction from density on the fly and blurs the base and the three
-     tail sigmas from one strip; Y pass sums the four planes (legacy order) and redevelops; without
-     DIR blur, one pass (correction + redevelop).
+     tail sigmas from one strip; Y pass sums the four planes (coefficients folded into the weights,
+     legacy order: base, tails 0..2) into the output buffer; a separate in-place redevelop op
+     (kept out of the blur kernel: it cost registers/occupancy there); without DIR blur, one pass
+     (correction + redevelop, bit-exact).
+   - Shared arrays are sized by the op specialisation constant, so a pipeline only reserves the
+     shared memory of its own op (the X strip cost the Y/redevelop pipelines occupancy).
    Weight tables (normalised, legacy radius and exp-ratio recurrence) are built on the CPU.
    `SPEKTRAFILM_VULKAN_BLUR_IMPL=legacy` selects the legacy passes (flag shared with the
    halation/scanner-post work, read by `spaDiffusionDirLegacyBlur()`).

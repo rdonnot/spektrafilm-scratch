@@ -123,11 +123,16 @@ layout(push_constant) uniform CoreParams {
 } params;
 
 // Row strip, one array per channel, padded every 32 floats (conflict-free strided reads).
-shared float stripR[kStripPadded];
-shared float stripG[kStripPadded];
-shared float stripB[kStripPadded];
-shared float weightShared[kMaxComponents * kWeightStride];
-shared float stage[kTile * 3u];
+// Sized by the op (specialisation constant): a pipeline only reserves the shared memory its op
+// uses (the X strip and staging buffer would otherwise cost the other ops occupancy).
+const uint kStripShared = kOp == kOpBlurX ? kStripPadded : 1u;
+const uint kWeightShared = (kOp == kOpBlurX || kOp == kOpBlurY) ? kMaxComponents * kWeightStride : 1u;
+const uint kStageShared = kOp == kOpBlurX ? kTile * 3u : 1u;
+shared float stripR[kStripShared];
+shared float stripG[kStripShared];
+shared float stripB[kStripShared];
+shared float weightShared[kWeightShared];
+shared float stage[kStageShared];
 
 uint stripSlot(uint i) {
   return i + (i >> 5u);

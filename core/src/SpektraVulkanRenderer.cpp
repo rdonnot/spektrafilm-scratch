@@ -1516,7 +1516,7 @@ struct VulkanSharedBackend {
   VkShaderModule spaDiffusionFastShaderModule = VK_NULL_HANDLE;
   VkShaderModule spaDirFastShaderModule = VK_NULL_HANDLE;
   std::array<VkPipeline, 3> spaDiffusionFastPipelines{};
-  std::array<VkPipeline, 3> spaDirFastPipelines{};
+  std::array<VkPipeline, 4> spaDirFastPipelines{};
   bool spaBlurFastAvailable = false;
   // SPA-EXT end
 
@@ -1857,9 +1857,11 @@ private:
     const std::string savedError = lastError;
     bool ok = loadShaderModule("shaders/SpektraDiffusionFast.comp.spv", spaDiffusionFastShaderModule) &&
       loadShaderModule("shaders/SpektraDirFast.comp.spv", spaDirFastShaderModule);
-    for (uint32_t op = 0u; ok && op < 3u; ++op) {
-      ok = spaCreateOpPipeline(spaDiffusionFastShaderModule, op, spaDiffusionFastPipelines[op]) &&
-        spaCreateOpPipeline(spaDirFastShaderModule, op, spaDirFastPipelines[op]);
+    for (uint32_t op = 0u; ok && op < spaDiffusionFastPipelines.size(); ++op) {
+      ok = spaCreateOpPipeline(spaDiffusionFastShaderModule, op, spaDiffusionFastPipelines[op]);
+    }
+    for (uint32_t op = 0u; ok && op < spaDirFastPipelines.size(); ++op) {
+      ok = spaCreateOpPipeline(spaDirFastShaderModule, op, spaDirFastPipelines[op]);
     }
     lastError = savedError;
     spaBlurFastAvailable = ok;
@@ -2769,7 +2771,8 @@ constexpr uint32_t kSpaDirMaxComponents = 4u;     // SpektraDirFast.comp kMaxCom
 constexpr uint32_t kSpaBlurMaxEntries = 40u;
 constexpr uint32_t kSpaBlurGroup = 128u;          // local_size_x of both shaders
 constexpr uint32_t kSpaBlurTile = 512u;           // X pass: pixels per workgroup row (128 x 4)
-constexpr uint32_t kSpaBlurRows = 16u;            // Y pass: rows per thread (both shaders kRows)
+constexpr uint32_t kSpaBlurRows = 16u;            // Y pass: rows per thread (SpektraDiffusionFast.comp kRows)
+constexpr uint32_t kSpaDirRows = 32u;             // Y pass: rows per thread (SpektraDirFast.comp kRows)
 constexpr uint32_t kSpaBlurFlagSourceFull = 1u;
 constexpr uint32_t kSpaBlurFlagAccumulate = 2u;
 constexpr uint32_t kSpaBlurFlagFinal = 4u;
@@ -2782,6 +2785,7 @@ enum : uint32_t {
   kSpaDirOpBlurX = 0u,
   kSpaDirOpBlurYRedevelop = 1u,
   kSpaDirOpDirect = 2u,
+  kSpaDirOpRedevelopInPlace = 3u,
 };
 
 // std430 mirror of BlurEntry / BlurTables in the fast shaders.
@@ -7330,7 +7334,7 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     insertComputeBarrier();
   };
   // SPA-EXT begin: diffusion / DIR fast blur steps. Profiler op ids continue the legacy ones:
-  // diffusion 14 pyramid, 15 blur_x, 16 blur_y; DIR 7 blur_x, 8 blur_y_redevelop, 9 direct.
+  // diffusion 14 pyramid, 15 blur_x, 16 blur_y; DIR 7 blur_x, 8 blur_y, 9 direct, 10 redevelop.
   auto spaDispatchBlurStep = [&](
     VkDescriptorSet descriptorSet,
     bool dir,
@@ -7347,7 +7351,8 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     if (blurX) {
       groupsX = (width + kSpaBlurTile - 1u) / kSpaBlurTile;
     } else if (blurY) {
-      groupsY = (height + kSpaBlurRows - 1u) / kSpaBlurRows;
+      const uint32_t rows = dir ? kSpaDirRows : kSpaBlurRows;
+      groupsY = (height + rows - 1u) / rows;
     }
     const uint32_t profileOp = (dir ? 7u : 14u) + step.op;
     pushConstants._pad0 = profileOp;
@@ -7470,6 +7475,7 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
       if (dirBlurPath) {
         spaDispatchBlurStep(coreFrame.dirDescriptorSets[0], true, "dir", {kSpaDirOpBlurX, 0u, true, 0u, 0u});
         spaDispatchBlurStep(coreFrame.dirDescriptorSets[6], true, "dir", {kSpaDirOpBlurYRedevelop, 0u, true, 0u, 0u});
+        spaDispatchBlurStep(coreFrame.dirDescriptorSets[6], true, "dir", {kSpaDirOpRedevelopInPlace, 0u, true, 0u, 0u});
       } else {
         spaDispatchBlurStep(coreFrame.dirDescriptorSets[6], true, "dir", {kSpaDirOpDirect, 0u, true, 0u, 0u});
       }

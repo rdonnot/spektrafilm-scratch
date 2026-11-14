@@ -7,8 +7,10 @@
 // - kOpBlurX: A is computed on the fly from the film density into a shared row strip
 //   (clamp-to-edge apron), and the X pass of every sigma (base + 3 tails) is done from that strip
 //   with CPU-built normalised weight tables (pair sums shared by all sigmas) -> packed rgb planes.
-// - kOpBlurYRedevelop: register-blocked (kRows rows per thread, weights in blocks) Y pass of every plane, combined in
-//   the legacy order (base first, then tails 0, 1, 2), then the redevelop of the legacy kOpRedevelop.
+// - kOpBlurYRedevelop: register-blocked (kRows rows per thread, input rows and weights in blocks) Y
+//   pass of every plane, coefficients folded into the weights; writes the correction into the
+//   output buffer. kOpRedevelopInPlace then redevelops it in place (legacy kOpRedevelop; kept
+//   out of the blur kernel, where it costs registers and occupancy).
 // - kOpDirect (no DIR blur): correction + redevelop in one pass.
 // One pipeline per op (specialisation constant kOp). Alpha comes from the develop input (raw.a).
 
@@ -18,13 +20,14 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 const uint kOpBlurX = 0u;
 const uint kOpBlurYRedevelop = 1u;
 const uint kOpDirect = 2u;
+const uint kOpRedevelopInPlace = 3u;
 
 const uint kGroup = 128u;
 const uint kMaxComponents = 4u;
 const uint kOutputsPerThread = 4u;
 const uint kTile = kGroup * kOutputsPerThread;
 const uint kRadiusCap = 256u;
-const uint kRows = 16u;
+const uint kRows = 32u;
 const uint kRowBlock = 4u;
 const uint kApronExtra = 2u * kOutputsPerThread;
 const uint kWeightStride = kRadiusCap + kRows + kRowBlock + 1u;
@@ -117,11 +120,16 @@ layout(push_constant) uniform CoreParams {
 } params;
 
 // Row strip, one array per channel, padded every 32 floats (conflict-free strided reads).
-shared float stripR[kStripPadded];
-shared float stripG[kStripPadded];
-shared float stripB[kStripPadded];
-shared float weightShared[kMaxComponents * kWeightStride];
-shared float stage[kTile * 3u];
+// Sized by the op (specialisation constant): a pipeline only reserves the shared memory its op
+// uses (the X strip and staging buffer would otherwise cost the other ops occupancy).
+const uint kStripShared = kOp == kOpBlurX ? kStripPadded : 1u;
+const uint kWeightShared = (kOp == kOpBlurX || kOp == kOpBlurYRedevelop) ? kMaxComponents * kWeightStride : 1u;
+const uint kStageShared = kOp == kOpBlurX ? kTile * 3u : 1u;
+shared float stripR[kStripShared];
+shared float stripG[kStripShared];
+shared float stripB[kStripShared];
+shared float weightShared[kWeightShared];
+shared float stage[kStageShared];
 
 uint stripSlot(uint i) {
   return i + (i >> 5u);
@@ -471,7 +479,7 @@ void runBlurYRedevelop() {
     const uint y = y0 + i;
     if (y < yEnd) {
       const uint index = y * gridWidth + x;
-      buf3[index] = redevelop(index, correction[i]);
+      buf3[index] = vec4(correction[i], 0.0);
     }
   }
 }
@@ -490,7 +498,8 @@ void runDirect() {
     return;
   }
   const uint index = y * params.width + x;
-  buf3[index] = redevelop(index, correctionFromDensity(in2[index].rgb));
+  const vec3 correction = kOp == kOpRedevelopInPlace ? buf3[index].rgb : correctionFromDensity(in2[index].rgb);
+  buf3[index] = redevelop(index, correction);
 }
 
 void main() {
@@ -499,6 +508,6 @@ void main() {
   } else if (kOp == kOpBlurYRedevelop) {
     runBlurYRedevelop();
   } else {
-    runDirect();
+    runDirect();   // kOpDirect, kOpRedevelopInPlace
   }
 }
