@@ -1246,44 +1246,54 @@ void productionFusedTile(uint baseSeed) {
     grainShared[infoBase + lid * 5u + 3u] = info.invWeightSum;
     grainShared[infoBase + lid * 5u + 4u] = copy ? -1.0 : float(min(int(info.radius), radius));
   }
-  for (uint i = lid; i < tileCount; i += kGrainTileThreads) {
+  // one item = one tile entry and one channel (its three layers share the curve search): the
+  // 3 * T items spread evenly over the 256 threads
+  for (uint item = lid; item < 3u * tileCount; item += kGrainTileThreads) {
+    const uint channel = item / tileCount;
+    const uint i = item - channel * tileCount;
     const uint ty = i / tileW;
     const uint tx = i - ty * tileW;
     const uint px = clampX(origin.x + int(tx) - radius);
     const uint py = clampY(origin.y + int(ty) - radius);
-    const vec4 source = loadSourcePixel(py * params.width + px);
-    float values[9];
-    productionComponents(source.rgb, outputPixelFilmUm(uvec2(px, py)), baseSeed, values);
-    for (uint c = 0u; c < 9u; ++c) {
-      grainShared[c * tileCount + i] = values[c];
+    const vec3 cmy = loadSourcePixel(py * params.width + px).rgb;
+    const vec2 filmUm = outputPixelFilmUm(uvec2(px, py));
+    if (u(kFrameIntGrainSublayersEnabled) == 0u) {
+      grainShared[channel * tileCount + i] = productionLayerParticleDensity(cmy, 0u, channel, filmUm, baseSeed);
+      grainShared[(3u + channel) * tileCount + i] = 0.0;
+      grainShared[(6u + channel) * tileCount + i] = 0.0;
+    } else {
+      const vec3 layers = interpDensityLayers3(channelComponent(cmy, channel), channel);
+      for (uint layer = 0u; layer < 3u; ++layer) {
+        grainShared[(layer * 3u + channel) * tileCount + i] =
+          productionLayerFromInterp(layers[int(layer)], layer, channel, filmUm, baseSeed);
+      }
     }
   }
   memoryBarrierShared();
   barrier();
 
-  for (uint i = lid; i < xCount; i += kGrainTileThreads) {
+  for (uint item = lid; item < 9u * xCount; item += kGrainTileThreads) {
+    const uint c = item / xCount;
+    const uint i = item - c * xCount;
     const uint row = i / kGrainTileWidth;
     const uint col = i - row * kGrainTileWidth;
-    const uint center = row * tileW + col + uint(radius);
-    for (uint c = 0u; c < 9u; ++c) {
-      const uint base = c * tileCount + center;
-      const float blurRadius = grainShared[infoBase + c * 5u + 4u];
-      float value = grainShared[base];
-      if (blurRadius >= 0.0) {
-        float weight = grainShared[infoBase + c * 5u];
-        float ratio = grainShared[infoBase + c * 5u + 1u];
-        const float ratioStep = grainShared[infoBase + c * 5u + 2u];
-        const int r = int(blurRadius);
-        for (int offset = 1; offset <= r; ++offset) {
-          const float samplePair = grainShared[base - uint(offset)] + grainShared[base + uint(offset)];
-          value += weight * samplePair;
-          weight *= ratio;
-          ratio *= ratioStep;
-        }
-        value = value * grainShared[infoBase + c * 5u + 3u];
+    const uint base = c * tileCount + row * tileW + col + uint(radius);
+    const float blurRadius = grainShared[infoBase + c * 5u + 4u];
+    float value = grainShared[base];
+    if (blurRadius >= 0.0) {
+      float weight = grainShared[infoBase + c * 5u];
+      float ratio = grainShared[infoBase + c * 5u + 1u];
+      const float ratioStep = grainShared[infoBase + c * 5u + 2u];
+      const int r = int(blurRadius);
+      for (int offset = 1; offset <= r; ++offset) {
+        const float samplePair = grainShared[base - uint(offset)] + grainShared[base + uint(offset)];
+        value += weight * samplePair;
+        weight *= ratio;
+        ratio *= ratioStep;
       }
-      grainShared[xBase + c * xCount + i] = value;
+      value = value * grainShared[infoBase + c * 5u + 3u];
     }
+    grainShared[xBase + item] = value;
   }
   memoryBarrierShared();
   barrier();

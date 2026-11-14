@@ -2266,7 +2266,7 @@ SpaGrainPlan spaMakeGrainPlan(
   plan.microBlur = sublayers &&
     std::max(params.grainMicroStructureScale, 0.0f) / std::max(filmPixelSizeUm, 1.0e-6f) > 0.4f;
 
-  plan.fused = false && production && blurRecurrence && !(plan.microNoise && plan.microBlur) &&
+  plan.fused = production && blurRecurrence && !(plan.microNoise && plan.microBlur) &&
     (plan.layerBlurSkip || plan.layerTileRadius <= kSpaGrainLayerTileMaxRadius);
   plan.fusedTile = plan.fused && !plan.layerBlurSkip;
   // without noise the micro buffer is a constant 1 (blurred: 1 within one ulp), so ops 4-6 are skipped
