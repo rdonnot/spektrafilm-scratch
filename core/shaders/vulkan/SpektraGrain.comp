@@ -241,16 +241,26 @@ vec4 sampleDestination(int x, int y) {
   return loadDestinationPixel(sy * params.width + sx);
 }
 
+// SPA-EXT begin: grain optimisation step 0, component-planar layer layout (c * pixelCount + pixel)
+uint layerIndex(uint pixel, uint component) {
+  return component * (params.width * params.height) + pixel;
+}
+// SPA-EXT end
+
 float sampleLayerA(int x, int y, uint component) {
   const uint sx = clampX(x);
   const uint sy = clampY(y);
-  return grainLayerA[(sy * params.width + sx) * 9u + component];
+// SPA-EXT begin: step 0 planar layer index
+  return grainLayerA[layerIndex(sy * params.width + sx, component)];
+// SPA-EXT end
 }
 
 float sampleLayerB(int x, int y, uint component) {
   const uint sx = clampX(x);
   const uint sy = clampY(y);
-  return grainLayerB[(sy * params.width + sx) * 9u + component];
+// SPA-EXT begin: step 0 planar layer index
+  return grainLayerB[layerIndex(sy * params.width + sx, component)];
+// SPA-EXT end
 }
 
 vec4 sampleMicroA(int x, int y) {
@@ -737,15 +747,19 @@ vec3 resolveGrainSynthesisDensity(uint index) {
   vec3 density = vec3(0.0);
   if (u(kFrameIntGrainSynthesisLayered) == 0u) {
     density = vec3(
-      max(grainLayerA[index * 9u], 0.0),
-      max(grainLayerA[index * 9u + 1u], 0.0),
-      max(grainLayerA[index * 9u + 2u], 0.0)
+// SPA-EXT begin: step 0 planar layer index
+      max(grainLayerA[layerIndex(index, 0u)], 0.0),
+      max(grainLayerA[layerIndex(index, 1u)], 0.0),
+      max(grainLayerA[layerIndex(index, 2u)], 0.0)
+// SPA-EXT end
     );
   } else {
     for (uint layer = 0u; layer < 3u; ++layer) {
-      density.r += max(grainLayerA[index * 9u + layer * 3u], 0.0);
-      density.g += max(grainLayerA[index * 9u + layer * 3u + 1u], 0.0);
-      density.b += max(grainLayerA[index * 9u + layer * 3u + 2u], 0.0);
+// SPA-EXT begin: step 0 planar layer index
+      density.r += max(grainLayerA[layerIndex(index, layer * 3u)], 0.0);
+      density.g += max(grainLayerA[layerIndex(index, layer * 3u + 1u)], 0.0);
+      density.b += max(grainLayerA[layerIndex(index, layer * 3u + 2u)], 0.0);
+// SPA-EXT end
     }
   }
   density *= max(loadMicroAPixel(index).rgb, vec3(0.0));
@@ -1064,7 +1078,9 @@ void main() {
     const uint component = gid3.z;
     const uint layer = component / 3u;
     const uint channel = component - layer * 3u;
-    grainLayerA[index * 9u + component] = productionLayerParticleDensity(
+// SPA-EXT begin: step 0 planar layer index
+    grainLayerA[layerIndex(index, component)] = productionLayerParticleDensity(
+// SPA-EXT end
       loadSourcePixel(index).rgb,
       layer,
       channel,
@@ -1078,7 +1094,9 @@ void main() {
     if (gid3.z >= 9u) {
       return;
     }
-    grainLayerA[index * 9u + gid3.z] = grainSynthesisLayerFromDensity(gid3, baseSeed);
+// SPA-EXT begin: step 0 planar layer index
+    grainLayerA[layerIndex(index, gid3.z)] = grainSynthesisLayerFromDensity(gid3, baseSeed);
+// SPA-EXT end
     return;
   }
 
@@ -1086,7 +1104,9 @@ void main() {
     if (gid3.z >= 9u) {
       return;
     }
-    grainLayerB[index * 9u + gid3.z] = layerBlurX(gid3, true);
+// SPA-EXT begin: step 0 planar layer index
+    grainLayerB[layerIndex(index, gid3.z)] = layerBlurX(gid3, true);
+// SPA-EXT end
     return;
   }
 
@@ -1094,7 +1114,9 @@ void main() {
     if (gid3.z >= 9u) {
       return;
     }
-    grainLayerA[index * 9u + gid3.z] = layerBlurY(gid3, false);
+// SPA-EXT begin: step 0 planar layer index
+    grainLayerA[layerIndex(index, gid3.z)] = layerBlurY(gid3, false);
+// SPA-EXT end
     return;
   }
 
@@ -1135,9 +1157,11 @@ void main() {
     const vec4 source = loadSourcePixel(index);
     if (u(kFrameIntGrainSublayersEnabled) == 0u) {
       storeDestinationPixel(index, vec4(
-        max(grainLayerA[index * 9u], 0.0),
-        max(grainLayerA[index * 9u + 1u], 0.0),
-        max(grainLayerA[index * 9u + 2u], 0.0),
+// SPA-EXT begin: step 0 planar layer index
+        max(grainLayerA[layerIndex(index, 0u)], 0.0),
+        max(grainLayerA[layerIndex(index, 1u)], 0.0),
+        max(grainLayerA[layerIndex(index, 2u)], 0.0),
+// SPA-EXT end
         source.a
       ));
       return;
@@ -1145,9 +1169,11 @@ void main() {
     const vec3 densityMin = vec3(channelDensityMin(0u), channelDensityMin(1u), channelDensityMin(2u));
     vec3 density = vec3(0.0);
     for (uint layer = 0u; layer < 3u; ++layer) {
-      density.r += grainLayerA[index * 9u + layer * 3u];
-      density.g += grainLayerA[index * 9u + layer * 3u + 1u];
-      density.b += grainLayerA[index * 9u + layer * 3u + 2u];
+// SPA-EXT begin: step 0 planar layer index
+      density.r += grainLayerA[layerIndex(index, layer * 3u)];
+      density.g += grainLayerA[layerIndex(index, layer * 3u + 1u)];
+      density.b += grainLayerA[layerIndex(index, layer * 3u + 2u)];
+// SPA-EXT end
     }
     density *= loadMicroAPixel(index).rgb;
     storeDestinationPixel(index, vec4(max(density - densityMin, vec3(0.0)), source.a));

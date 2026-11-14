@@ -140,3 +140,19 @@ profiler, no render change), before any optimisation. It builds the separate
 (device mode) and through the unchanged CPU path; at 1080p, UHD and 1001x517, core and the
 full pipeline, with and without auto exposure, the outputs are bit-identical (max abs
 diff 0) and the auto-exposure EV matches exactly.
+
+## Grain optimisation (2026-11-14, branch opt-grain)
+
+Speed and VRAM work on the grain passes (plan: `docs/plans/GRAIN_PLAN.md`), checked with the
+quality gate against the original renderer. Every block is marked `// SPA-EXT begin` /
+`// SPA-EXT end` (in the shader too); unlike the earlier patches these blocks also replace
+upstream lines, so on an upstream sync re-apply them by hand at the same places.
+The legacy multi-pass grain chain stays selectable with `SPEKTRAFILM_VULKAN_GRAIN_IMPL=legacy`
+(read once per process) for A/B.
+
+### `shaders/vulkan/SpektraGrain.comp`
+
+- Step 0: the 9-component layer buffers (`grainLayerA/B`) are component-planar,
+  `layerIndex(pixel, c) = c * width * height + pixel`, instead of `pixel * 9 + c` (coalesced
+  accesses; bit-exact). Touches `sampleLayerA/B`, `resolveGrainSynthesisDensity`, and the
+  op 1 / 7 / 11 / 2 / 3 writes and reads in `main()`.
