@@ -1,0 +1,6 @@
+build/
+build_*/
+*.user
+.vs/
+tools/.scratch_state.json
+__pycache__/
