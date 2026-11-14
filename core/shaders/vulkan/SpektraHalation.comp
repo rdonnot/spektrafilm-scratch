@@ -621,6 +621,11 @@ void spaFusedBounceY() {
   const int yBase = int(params.activeOriginY) + int(gl_WorkGroupID.y) * kBySpan;
   const uint rowStride = spaPlaneBlocksPerRow() * 24u;
 
+  const vec3 amount = max(vec3(
+    f(kFrameHalationStrengthR),
+    f(kFrameHalationStrengthG),
+    f(kFrameHalationStrengthB)
+  ), vec3(0.0)) * max(f(kFrameHalationAmount), 0.0);
   vec3 accum[8];
   for (int i = 0; i < 8; ++i) {
     accum[i] = vec3(0.0);
@@ -631,6 +636,11 @@ void spaFusedBounceY() {
     const int apron = g.radius;
     const int p0 = apron + group * 8;
     [[unroll]] for (int c = 0; c < 3; ++c) {
+      // A channel with zero bounce strength resolves to raw + 0 * accum = raw (the stock
+      // default has B = 0): skip its blur, accum stays 0 and the result is the same.
+      if (amount[c] <= 0.0) {
+        continue;
+      }
       const uint channelBase = spaPlaneBlockBase(uint(k), 0u, xb) + uint(c) * 8u;
       barrier();
       for (int index = lid; index < (kBySpan + 2 * apron) * 8; index += threads) {
@@ -657,11 +667,6 @@ void spaFusedBounceY() {
       x >= int(params.width)) {
     return;
   }
-  const vec3 amount = max(vec3(
-    f(kFrameHalationStrengthR),
-    f(kFrameHalationStrengthG),
-    f(kFrameHalationStrengthB)
-  ), vec3(0.0)) * max(f(kFrameHalationAmount), 0.0);
   const int y0 = yBase + group * 8;
   for (int i = 0; i < 8; ++i) {
     const int y = y0 + i;

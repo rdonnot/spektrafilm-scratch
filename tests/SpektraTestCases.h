@@ -30,6 +30,7 @@ struct EffectSet {
     bool printDiffusion = false;
     bool dir = false;
     bool scanner = false;
+    bool halationBoost = false;   // halationBoostEv > 0 (frame-max boost before halation)
     Grain grain = Grain::Off;
     bool autoExposure = false;
 
@@ -78,6 +79,7 @@ inline bool parseEffects(const std::string &text, EffectSet &e) {
         else if (item == "print_diffusion") e.printDiffusion = true;
         else if (item == "dir") e.dir = true;
         else if (item == "scanner" || item == "scanner_post") e.scanner = true;
+        else if (item == "halation_boost") e.halation = e.halationBoost = true;
         else return false;
     }
     return true;
@@ -97,6 +99,7 @@ inline std::string describe(const EffectSet &e) {
     add(e.dir, "dir");
     add(e.scanner, "scanner");
     if (e.halation && e.cameraDiffusion && e.printDiffusion && e.dir && e.scanner) s = "all effects";
+    if (e.halationBoost) s += "+boost";
     if (s.empty()) s = "core";
     s += std::string(" + grain ") + grainName(e.grain);
     if (e.autoExposure) s += " + auto exposure";
@@ -125,6 +128,11 @@ inline spektrafilm::RenderParams makeEffectParams(const EffectSet &e) {
         params.halationStrengthR = 0.035f;
         params.halationStrengthG = 0.012f;
         params.halationStrengthB = 0.002f;
+        if (e.halationBoost) {
+            params.halationBoostEv = 1.5f;
+            params.halationBoostRange = 0.3f;
+            params.halationProtectEv = 2.0f;
+        }
     }
     if (e.cameraDiffusion) {
         params.cameraDiffusionEnabled = true;
@@ -211,6 +219,11 @@ inline EffectSet only(bool EffectSet::*field) {
     e.*field = true;
     return e;
 }
+inline EffectSet halationBoostOnly() {
+    EffectSet e;
+    e.halation = e.halationBoost = true;
+    return e;
+}
 inline EffectSet grainOnly(Grain g) {
     EffectSet e;
     e.grain = g;
@@ -226,6 +239,9 @@ inline std::vector<GateCaseDef> gateCaseDefs() {
     return {
         {"core", EffectSet{}, false, false},
         {"halation", only(&EffectSet::halation), false, false},
+        // halation boost (frame max): references from the baseline core, made separately
+        // (not in the first reference set)
+        {"halation_boost", halationBoostOnly(), false, false},
         {"camera_diffusion", only(&EffectSet::cameraDiffusion), false, false},
         {"print_diffusion", only(&EffectSet::printDiffusion), false, false},
         {"dir", only(&EffectSet::dir), false, false},
