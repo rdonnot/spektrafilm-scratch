@@ -556,9 +556,14 @@ const int kSpTH = 8;
 const int kSpSharedFloats = 8192;  // the renderer checks the layout fits, else legacy passes
 const int kSpRMax = 16;
 const int kSpTaps = 2 * kSpRMax + 1;
-shared float spaSp[kSpSharedFloats];
-shared float spaSpWeights[3 * kSpTaps];
-shared float spaSpWeightSums[3];
+const int kSpWeightsOff = kSpSharedFloats;
+const int kSpWeightSumsOff = kSpWeightsOff + 3 * kSpTaps;
+const int kSpSharedTotal = kSpWeightSumsOff + 3;  // 8294
+// One shared array sized by a specialisation constant: the upstream pipeline keeps the
+// default (1 element) and pays no shared memory for this kernel; the fused pipeline is
+// created with kSpSharedTotal.
+layout(constant_id = 3) const int kSpaSharedFloats = 1;
+shared float spaSp[kSpaSharedFloats];
 
 struct SpaRegion {
   ivec2 origin;
@@ -631,8 +636,13 @@ void spaStore3(SpaRegion r, ivec2 p, vec3 v) {
   spaSp[i + 2] = v.z;
 }
 
+// Function argument, not a constant index: the array's declared (default) size is 1.
+float spaSpWeightSum(int stage) {
+  return spaSp[kSpWeightSumsOff + stage];
+}
+
 float spaWeight(int stage, int offset) {
-  return spaSpWeights[stage * kSpTaps + offset + kSpRMax];
+  return spaSp[kSpWeightsOff + stage * kSpTaps + offset + kSpRMax];
 }
 
 // 0 = identity (stage off, or sigma <= 1e-4 where the upstream blur returns the source).
@@ -682,10 +692,10 @@ void spaFusedScannerPost() {
     float weightSum = 0.0;
     for (int offset = -radius[lid]; offset <= radius[lid]; ++offset) {
       const float weight = gaussianWeight(float(offset), sigma[lid]);
-      spaSpWeights[lid * kSpTaps + offset + kSpRMax] = weight;
+      spaSp[kSpWeightsOff + lid * kSpTaps + offset + kSpRMax] = weight;
       weightSum += weight;
     }
-    spaSpWeightSums[lid] = weightSum;
+    spaSp[kSpWeightSumsOff + lid] = weightSum;
   }
 
   if (glare) {
@@ -700,7 +710,7 @@ void spaFusedScannerPost() {
     }
     barrier();
     if (rg > 0) {
-      const float norm = max(spaSpWeightSums[0], 1.0e-8);
+      const float norm = max(spaSpWeightSum(0), 1.0e-8);
       for (int cell = lid; cell < gxReg.size.x * gxReg.size.y; cell += threads) {
         const ivec2 p = spaRegionCell(gxReg, cell);
         if (spaInImage(p)) {
@@ -719,7 +729,7 @@ void spaFusedScannerPost() {
 
   {
     const vec3 glareRgb = vec3(f(kFrameGlareRgbR), f(kFrameGlareRgbG), f(kFrameGlareRgbB));
-    const float norm = max(spaSpWeightSums[0], 1.0e-8);
+    const float norm = max(spaSpWeightSum(0), 1.0e-8);
     for (int cell = lid; cell < pReg.size.x * pReg.size.y; cell += threads) {
       const ivec2 p = spaRegionCell(pReg, cell);
       if (!spaInImage(p)) {
@@ -746,7 +756,7 @@ void spaFusedScannerPost() {
 
   SpaRegion finalReg = pReg;
   if (rs > 0) {
-    const float norm = max(spaSpWeightSums[1], 1.0e-8);
+    const float norm = max(spaSpWeightSum(1), 1.0e-8);
     for (int cell = lid; cell < sxReg.size.x * sxReg.size.y; cell += threads) {
       const ivec2 p = spaRegionCell(sxReg, cell);
       if (spaInImage(p)) {
@@ -773,7 +783,7 @@ void spaFusedScannerPost() {
   }
 
   if (ru > 0) {
-    const float norm = max(spaSpWeightSums[2], 1.0e-8);
+    const float norm = max(spaSpWeightSum(2), 1.0e-8);
     for (int cell = lid; cell < uxReg.size.x * uxReg.size.y; cell += threads) {
       const ivec2 p = spaRegionCell(uxReg, cell);
       if (spaInImage(p)) {
@@ -801,7 +811,7 @@ void spaFusedScannerPost() {
       for (int offset = -ru; offset <= ru; ++offset) {
         value += spaWeight(2, offset) * spaLoad3(uxReg, p + ivec2(0, offset));
       }
-      blurred = value / max(spaSpWeightSums[2], 1.0e-8);
+      blurred = value / max(spaSpWeightSum(2), 1.0e-8);
     }
     const vec3 sourceRgb = pixel.rgb;
     pixel.rgb = max(sourceRgb + f(kFrameScannerUnsharpAmount) * (sourceRgb - blurred), min(sourceRgb, vec3(0.0)));

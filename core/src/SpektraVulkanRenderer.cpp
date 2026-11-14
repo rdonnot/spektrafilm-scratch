@@ -1837,17 +1837,21 @@ private:
     return true;
   }
 
-  // SPA-EXT begin: specialised pipelines (constant_id 0 = operation, 1/2 = workgroup size)
-  VkPipeline spaCreateSpecializedPipeline(VkShaderModule shaderModule, uint32_t operation, uint32_t sizeX, uint32_t sizeY) {
-    const uint32_t values[3] = {operation, sizeX, sizeY};
-    VkSpecializationMapEntry entries[3]{};
-    for (uint32_t index = 0; index < 3u; ++index) {
+  // SPA-EXT begin: specialised pipelines (constant_id 0 = operation, 1/2 = workgroup size,
+  // 3/4 = shared float / uint array lengths; the upstream pipelines keep 1 element each)
+  VkPipeline spaCreateSpecializedPipeline(
+    VkShaderModule shaderModule, uint32_t operation, uint32_t sizeX, uint32_t sizeY,
+    uint32_t sharedFloats, uint32_t sharedUints
+  ) {
+    const uint32_t values[5] = {operation, sizeX, sizeY, std::max(sharedFloats, 1u), std::max(sharedUints, 1u)};
+    VkSpecializationMapEntry entries[5]{};
+    for (uint32_t index = 0; index < 5u; ++index) {
       entries[index].constantID = index;
       entries[index].offset = index * sizeof(uint32_t);
       entries[index].size = sizeof(uint32_t);
     }
     VkSpecializationInfo specialization{};
-    specialization.mapEntryCount = 3u;
+    specialization.mapEntryCount = 5u;
     specialization.pMapEntries = entries;
     specialization.dataSize = sizeof(values);
     specialization.pData = values;
@@ -1868,14 +1872,20 @@ private:
   }
 
   void spaCreateFusedPipelines() {
-    // Halation ops 10..14 (fused scatter, bounce X, bounce Y, boost max, boost info).
-    static const uint32_t halationSizes[kSpaHalationFusedCount][2] = {{32u, 8u}, {32u, 2u}, {32u, 8u}, {256u, 1u}, {1u, 1u}};
+    // Halation ops 10..14 (fused scatter, bounce X, bounce Y, boost max, boost info):
+    // workgroup size and shared floats / uints (kScSharedFloats, kBxSharedFloats,
+    // kBySharedFloats and the 256-entry reduction in SpektraHalation.comp).
+    static const uint32_t halationSpec[kSpaHalationFusedCount][4] = {
+      {32u, 8u, 11024u, 1u}, {64u, 2u, 4644u, 1u}, {8u, 32u, 3888u, 1u}, {256u, 1u, 1u, 256u}, {1u, 1u, 1u, 1u}
+    };
     for (uint32_t index = 0; index < kSpaHalationFusedCount; ++index) {
       spaHalationFusedPipelines[index] = spaCreateSpecializedPipeline(
-        halationShaderModule, kSpaHalationFusedFirstOp + index, halationSizes[index][0], halationSizes[index][1]
+        halationShaderModule, kSpaHalationFusedFirstOp + index,
+        halationSpec[index][0], halationSpec[index][1], halationSpec[index][2], halationSpec[index][3]
       );
     }
-    spaScannerPostFusedPipeline = spaCreateSpecializedPipeline(scannerPostShaderModule, 9u, 32u, 8u);
+    // kSpSharedTotal in SpektraScannerPost.comp
+    spaScannerPostFusedPipeline = spaCreateSpecializedPipeline(scannerPostShaderModule, 9u, 32u, 8u, 8294u, 1u);
   }
 
   void spaDestroyFusedPipelines() {
@@ -5332,7 +5342,7 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
       std::max(firstSigmaUm, 1.0e-6f) * std::max(params.halationScale, 0.0f) * std::sqrt(3.0f) / spaPixelSizeUm
     );
     spaHalationFused = (!halationScatterEnabled || scatterRadius <= 12) &&   // kScRMax
-                       (!halationBounceEnabled || bounceRadius <= 128);      // kBxRMax
+                       (!halationBounceEnabled || bounceRadius <= 88);       // kBxRMax, kByRMax
   }
   const bool spaHalationBoostParallel =
     spaFusedBlur && halationBoostLocalReductionEnabled &&
@@ -5368,7 +5378,9 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     }
     spaScannerPostFused = rg <= 16 && rs <= 16 && ru <= 16 && slotA + slotB <= 8192;
   }
-  const VkDeviceSize spaBouncePlanesByteCount = static_cast<VkDeviceSize>(pixelCount) * 9u * sizeof(float);
+  // 3 bounce X planes, blocks of 8 pixels x rgb per row (see spaPlaneBlockBase in the shader)
+  const VkDeviceSize spaBouncePlanesByteCount =
+    3u * static_cast<VkDeviceSize>(height) * ((static_cast<VkDeviceSize>(width) + 7u) / 8u) * 24u * sizeof(float);
   // SPA-EXT end
   const uint32_t halationBoostPassCount = halationBoostEnabled
     ? (halationBoostMilestoneEnabled ? 1u : 3u)
@@ -7117,12 +7129,12 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
         if (halationBounceEnabled) {
           spaDispatchHalationFused(
             coreFrame.halationDescriptorSets[7], 11u /* kOpFusedBounceX */, 0u,
-            spaActiveGroups(pushConstants.activeWidth, 256u), spaActiveGroups(pushConstants.activeHeight, 2u),
+            ((pushConstants.activeOriginX & 7u) + pushConstants.activeWidth + 511u) / 512u, spaActiveGroups(pushConstants.activeHeight, 2u),
             pushConstants.activeWidth, pushConstants.activeHeight
           );
           spaDispatchHalationFused(
             coreFrame.halationDescriptorSets[8], 12u /* kOpFusedBounceY */, 0u,
-            spaActiveGroups(pushConstants.activeWidth, 32u), spaActiveGroups(pushConstants.activeHeight, 64u),
+            ((pushConstants.activeOriginX & 7u) + pushConstants.activeWidth + 7u) / 8u, spaActiveGroups(pushConstants.activeHeight, 256u),
             pushConstants.activeWidth, pushConstants.activeHeight
           );
         }

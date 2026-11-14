@@ -1,4 +1,7 @@
 #version 450
+// SPA-EXT begin: [[unroll]] in the fused passes
+#extension GL_EXT_control_flow_attributes : require
+// SPA-EXT end
 
 layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 
@@ -227,6 +230,15 @@ layout(std430, binding = 2) readonly buffer SpaInput2Uint {
   uint spaIn2u[];
 };
 
+// Shared memory: one float and one uint array sized by specialisation constants. The upstream
+// pipeline keeps the defaults (1 element), so these kernels cost it no shared memory; each
+// fused pipeline is created with exactly what its kernel needs (sizes in the renderer:
+// spaCreateFusedPipelines). Each kernel lays out its buffers in spaShared with offsets.
+layout(constant_id = 3) const int kSpaSharedFloats = 1;
+layout(constant_id = 4) const int kSpaSharedUints = 1;
+shared float spaShared[kSpaSharedFloats];
+shared uint spaSharedU[kSpaSharedUints];
+
 struct SpaGauss {
   vec3 weight;
   vec3 ratio;
@@ -284,51 +296,116 @@ vec4 spaLog10Raw(vec4 raw) {
   return vec4(log(max(raw.rgb, vec3(0.0)) + vec3(1.0e-10)) * kLog10E, raw.a);
 }
 
-// ---- Scatter: one 32x16 tile, source + X intermediate in shared memory ------------------
+/// ---- Register ring for N consecutive outputs along the blur direction (N = 4 or 8) -------
+// Offsets run in blocks of N (offset = block + S, block = 1, 1 + N, ...). At offset o output i
+// needs v[i - o] (ring L, slot (i - o) mod N) and v[i + o] (ring R, slot (i + o) mod N); each
+// step loads one new value into each ring (into the slot that just left), so there are no
+// register moves and every index is a compile-time constant. Per output the sum is still
+// center + sum_o (left_o + right_o) * w_o in offset order with the upstream weight recurrence,
+// i.e. gaussianSampleX/Y. `value[N]` (type T: vec3, or float for one channel) holds the
+// centers on entry and the blurred values on exit.
+#define SPA_RING_TAP(N, I, S) \
+  value[I] += (ringL[((I) + (N) - 1 - (S)) & ((N) - 1)] + ringR[((I) + 1 + (S)) & ((N) - 1)]) * weight;
+#define SPA_RING_TAPS4(S) \
+  SPA_RING_TAP(4, 0, S) SPA_RING_TAP(4, 1, S) SPA_RING_TAP(4, 2, S) SPA_RING_TAP(4, 3, S)
+#define SPA_RING_TAPS8(S) \
+  SPA_RING_TAP(8, 0, S) SPA_RING_TAP(8, 1, S) SPA_RING_TAP(8, 2, S) SPA_RING_TAP(8, 3, S) \
+  SPA_RING_TAP(8, 4, S) SPA_RING_TAP(8, 5, S) SPA_RING_TAP(8, 6, S) SPA_RING_TAP(8, 7, S)
+
+#define SPA_RING_STEP(N, TAPS, S, LOAD_LEFT, LOAD_RIGHT) \
+  if (block + (S) <= radius) { \
+    const int offset = block + (S); \
+    ringL[((N) - 1 - (S)) & ((N) - 1)] = LOAD_LEFT; \
+    ringR[(S)] = LOAD_RIGHT; \
+    TAPS(S) \
+    weightSum += 2.0 * weight; \
+    weight *= ratio; \
+    ratio *= ratioStep; \
+  }
+
+#define SPA_RING_BEGIN(T, N, RADIUS, WEIGHT, RATIO, RATIO_STEP) \
+    T ringL[N]; \
+    T ringR[N]; \
+    for (int i = 0; i < (N); ++i) { \
+      ringL[i] = value[i]; \
+      ringR[i] = value[i]; \
+    } \
+    const int radius = (RADIUS); \
+    const T ratioStep = (RATIO_STEP); \
+    T weightSum = T(1.0); \
+    T weight = (WEIGHT); \
+    T ratio = (RATIO);
+
+#define SPA_RING_END(T, N) \
+    const T norm = max(weightSum, T(1.0e-8)); \
+    for (int i = 0; i < (N); ++i) { \
+      value[i] /= norm; \
+    }
+
+#define SPA_RING_BLUR4(T, RADIUS, WEIGHT, RATIO, RATIO_STEP, LOAD_LEFT, LOAD_RIGHT) \
+  { \
+    SPA_RING_BEGIN(T, 4, RADIUS, WEIGHT, RATIO, RATIO_STEP) \
+    for (int block = 1; block <= radius; block += 4) { \
+      SPA_RING_STEP(4, SPA_RING_TAPS4, 0, LOAD_LEFT, LOAD_RIGHT) \
+      SPA_RING_STEP(4, SPA_RING_TAPS4, 1, LOAD_LEFT, LOAD_RIGHT) \
+      SPA_RING_STEP(4, SPA_RING_TAPS4, 2, LOAD_LEFT, LOAD_RIGHT) \
+      SPA_RING_STEP(4, SPA_RING_TAPS4, 3, LOAD_LEFT, LOAD_RIGHT) \
+    } \
+    SPA_RING_END(T, 4) \
+  }
+
+#define SPA_RING_BLUR8(T, RADIUS, WEIGHT, RATIO, RATIO_STEP, LOAD_LEFT, LOAD_RIGHT) \
+  { \
+    SPA_RING_BEGIN(T, 8, RADIUS, WEIGHT, RATIO, RATIO_STEP) \
+    for (int block = 1; block <= radius; block += 8) { \
+      SPA_RING_STEP(8, SPA_RING_TAPS8, 0, LOAD_LEFT, LOAD_RIGHT) \
+      SPA_RING_STEP(8, SPA_RING_TAPS8, 1, LOAD_LEFT, LOAD_RIGHT) \
+      SPA_RING_STEP(8, SPA_RING_TAPS8, 2, LOAD_LEFT, LOAD_RIGHT) \
+      SPA_RING_STEP(8, SPA_RING_TAPS8, 3, LOAD_LEFT, LOAD_RIGHT) \
+      SPA_RING_STEP(8, SPA_RING_TAPS8, 4, LOAD_LEFT, LOAD_RIGHT) \
+      SPA_RING_STEP(8, SPA_RING_TAPS8, 5, LOAD_LEFT, LOAD_RIGHT) \
+      SPA_RING_STEP(8, SPA_RING_TAPS8, 6, LOAD_LEFT, LOAD_RIGHT) \
+      SPA_RING_STEP(8, SPA_RING_TAPS8, 7, LOAD_LEFT, LOAD_RIGHT) \
+    } \
+    SPA_RING_END(T, 8) \
+  }
+
+// ---- Scatter: one 32x16 tile, raw rows + X intermediate in shared memory -----------------
+// Raw tile + apron at clamped coordinates in shared memory; per kernel the X blur of the rows
+// the Y blur reads (register ring, 4 cells per thread), then the Y blur from shared memory
+// with a weight table built once with the upstream recurrence (identical values).
 const int kScTW = 32;
 const int kScTH = 16;
 const int kScRMax = 12;  // the renderer uses the legacy passes above this radius
-const int kScSrcCap = (kScTW + 2 * kScRMax) * (kScTH + 2 * kScRMax);
-const int kScXCap = kScTW * (kScTH + 2 * kScRMax);
-shared float spaScSrc[3 * kScSrcCap];
-shared float spaScX[3 * kScXCap];
+const int kScSrcStride = kScTW + 2 * kScRMax + 1;  // odd: conflict-free ring loads
+const int kScSrcCap = kScSrcStride * (kScTH + 2 * kScRMax);
+const int kScXStride = kScTW + 1;  // odd: conflict-free ring stores
+const int kScXCap = kScXStride * (kScTH + 2 * kScRMax);
+const int kScWStride = kScRMax + 1;
+const int kScSrcOff = 0;
+const int kScXOff = kScSrcOff + 3 * kScSrcCap;
+const int kScWOff = kScXOff + 3 * kScXCap;  // vec4 slot per kernel and offset
+const int kScWSumOff = kScWOff + 4 * kScWStride * 4;
+const int kScSharedFloats = kScWSumOff + 4 * 4;  // 11024
+
+vec3 spaScVec(int index) {
+  return vec3(spaShared[index], spaShared[index + 1], spaShared[index + 2]);
+}
 
 vec3 spaScSrcLoad(int index) {
-  return vec3(spaScSrc[index], spaScSrc[index + kScSrcCap], spaScSrc[index + 2 * kScSrcCap]);
+  return vec3(
+    spaShared[kScSrcOff + index], spaShared[kScSrcOff + index + kScSrcCap], spaShared[kScSrcOff + index + 2 * kScSrcCap]
+  );
 }
 
 vec3 spaScXLoad(int index) {
-  return vec3(spaScX[index], spaScX[index + kScXCap], spaScX[index + 2 * kScXCap]);
+  return vec3(spaShared[kScXOff + index], spaShared[kScXOff + index + kScXCap], spaShared[kScXOff + index + 2 * kScXCap]);
 }
 
-vec3 spaScBlurSrcX(int center, SpaGauss g) {
-  vec3 value = spaScSrcLoad(center);
-  vec3 weightSum = vec3(1.0);
-  vec3 weight = g.weight;
-  vec3 ratio = g.ratio;
-  for (int offset = 1; offset <= g.radius; ++offset) {
-    const vec3 samplePair = spaScSrcLoad(center - offset) + spaScSrcLoad(center + offset);
-    value += samplePair * weight;
-    weightSum += 2.0 * weight;
-    weight *= ratio;
-    ratio *= g.ratioStep;
-  }
-  return value / max(weightSum, vec3(1.0e-8));
-}
-
-vec3 spaScBlurXY(int center, SpaGauss g) {
-  vec3 value = spaScXLoad(center);
-  vec3 weightSum = vec3(1.0);
-  vec3 weight = g.weight;
-  vec3 ratio = g.ratio;
-  for (int offset = 1; offset <= g.radius; ++offset) {
-    const vec3 samplePair = spaScXLoad(center - offset * kScTW) + spaScXLoad(center + offset * kScTW);
-    value += samplePair * weight;
-    weightSum += 2.0 * weight;
-    weight *= ratio;
-    ratio *= g.ratioStep;
-  }
-  return value / max(weightSum, vec3(1.0e-8));
+SpaGauss spaScatterGauss(int k) {
+  return k == 0
+    ? spaGauss(spaHalationSigma(kSigmaScatterCore, 0u), kScRMax)
+    : spaGauss(spaHalationSigma(kSigmaScatterTail, uint(k - 1)), kScRMax);
 }
 
 // Workgroup 32x8, two output rows per thread. sigmaMode bit 0: write log10 (no bounce pass).
@@ -340,55 +417,81 @@ void spaFusedScatter() {
   const int tileX = int(params.activeOriginX) + int(gl_WorkGroupID.x) * kScTW;
   const int tileY = int(params.activeOriginY) + int(gl_WorkGroupID.y) * kScTH;
 
-  SpaGauss g[4];
-  g[0] = spaGauss(spaHalationSigma(kSigmaScatterCore, 0u), kScRMax);
-  g[1] = spaGauss(spaHalationSigma(kSigmaScatterTail, 0u), kScRMax);
-  g[2] = spaGauss(spaHalationSigma(kSigmaScatterTail, 1u), kScRMax);
-  g[3] = spaGauss(spaHalationSigma(kSigmaScatterTail, 2u), kScRMax);
-  const int apron = max(max(g[0].radius, g[1].radius), max(g[2].radius, g[3].radius));
-  const int srcW = kScTW + 2 * apron;
-  const int srcH = kScTH + 2 * apron;
-
-  // Source rows/columns at clamped coordinates: shared (row, col) = in0(clamp(tileY - apron + row),
-  // clamp(tileX - apron + col)), exactly the pixels the separable passes read.
-  for (int i = lid; i < srcW * srcH; i += threads) {
-    const int row = i / srcW;
-    const int col = i - row * srcW;
-    const uint sx = safeIndex(tileX - apron + col, params.width);
-    const uint sy = safeIndex(tileY - apron + row, params.height);
-    const vec3 value = loadIn0Pixel(sy * params.width + sx).rgb;
-    spaScSrc[i] = value.r;
-    spaScSrc[i + kScSrcCap] = value.g;
-    spaScSrc[i + 2 * kScSrcCap] = value.b;
+  int apron = 0;
+  [[unroll]] for (int k = 0; k < 4; ++k) {
+    const SpaGauss g = spaScatterGauss(k);
+    apron = max(apron, g.radius);
+    if (lid == k) {
+      vec3 weight = g.weight;
+      vec3 ratio = g.ratio;
+      vec3 weightSum = vec3(1.0);
+      for (int offset = 1; offset <= g.radius; ++offset) {
+        const int w = kScWOff + (k * kScWStride + offset) * 4;
+        spaShared[w] = weight.r;
+        spaShared[w + 1] = weight.g;
+        spaShared[w + 2] = weight.b;
+        weightSum += 2.0 * weight;
+        weight *= ratio;
+        ratio *= g.ratioStep;
+      }
+      const vec3 norm = max(weightSum, vec3(1.0e-8));
+      spaShared[kScWSumOff + k * 4] = norm.r;
+      spaShared[kScWSumOff + k * 4 + 1] = norm.g;
+      spaShared[kScWSumOff + k * 4 + 2] = norm.b;
+    }
+  }
+  // shared (row, col) = raw(clamp(tileY - apron + row), clamp(tileX - apron + col))
+  for (int row = ty; row < kScTH + 2 * apron; row += 8) {
+    const uint rowBase = safeIndex(tileY - apron + row, params.height) * params.width;
+    for (int col = tx; col < kScTW + 2 * apron; col += 32) {
+      const vec3 value = loadIn0Pixel(rowBase + safeIndex(tileX - apron + col, params.width)).rgb;
+      const int s = row * kScSrcStride + col;
+      spaShared[kScSrcOff + s] = value.r;
+      spaShared[kScSrcOff + s + kScSrcCap] = value.g;
+      spaShared[kScSrcOff + s + 2 * kScSrcCap] = value.b;
+    }
   }
 
   vec3 core[2];
   vec3 tail[2];
   tail[0] = vec3(0.0);
   tail[1] = vec3(0.0);
-  for (int k = 0; k < 4; ++k) {
+  [[unroll]] for (int k = 0; k < 4; ++k) {
+    const SpaGauss g = spaScatterGauss(k);
     vec3 blurred[2];
-    if (g[k].identity) {
-      barrier();
+    barrier();
+    if (g.identity) {
       for (int m = 0; m < 2; ++m) {
-        blurred[m] = spaScSrcLoad((ty + 8 * m + apron) * srcW + tx + apron);
+        blurred[m] = spaScSrcLoad((ty + 8 * m + apron) * kScSrcStride + tx + apron);
       }
     } else {
-      const int radius = g[k].radius;
-      const int xRows = kScTH + 2 * radius;
-      barrier();
-      // X blur for rows clamp(tileY - radius + row): the rows the Y blur reads.
-      for (int i = lid; i < xRows * kScTW; i += threads) {
-        const int row = i / kScTW;
-        const int col = i - row * kScTW;
-        const vec3 value = spaScBlurSrcX((row + apron - radius) * srcW + col + apron, g[k]);
-        spaScX[i] = value.r;
-        spaScX[i + kScXCap] = value.g;
-        spaScX[i + 2 * kScXCap] = value.b;
+      // X blur of rows clamp(tileY - radius + row), the rows the Y blur reads: 8 threads per
+      // row, 4 cells each.
+      for (int task = lid; task < (kScTH + 2 * g.radius) * 8; task += threads) {
+        const int row = task >> 3;
+        const int seg = (task & 7) * 4;
+        const int p0 = (row + apron - g.radius) * kScSrcStride + apron + seg;
+        vec3 value[4];
+        for (int i = 0; i < 4; ++i) {
+          value[i] = spaScSrcLoad(p0 + i);
+        }
+        SPA_RING_BLUR4(vec3, g.radius, g.weight, g.ratio, g.ratioStep, spaScSrcLoad(p0 - offset), spaScSrcLoad(p0 + 3 + offset))
+        const int s = kScXOff + row * kScXStride + seg;
+        for (int i = 0; i < 4; ++i) {
+          spaShared[s + i] = value[i].r;
+          spaShared[s + i + kScXCap] = value[i].g;
+          spaShared[s + i + 2 * kScXCap] = value[i].b;
+        }
       }
       barrier();
       for (int m = 0; m < 2; ++m) {
-        blurred[m] = spaScBlurXY((ty + 8 * m + radius) * kScTW + tx, g[k]);
+        const int center = (ty + 8 * m + g.radius) * kScXStride + tx;
+        vec3 value = spaScXLoad(center);
+        for (int offset = 1; offset <= g.radius; ++offset) {
+          const vec3 samplePair = spaScXLoad(center - offset * kScXStride) + spaScXLoad(center + offset * kScXStride);
+          value += samplePair * spaScVec(kScWOff + (k * kScWStride + offset) * 4);
+        }
+        blurred[m] = value / spaScVec(kScWSumOff + k * 4);
       }
     }
     for (int m = 0; m < 2; ++m) {
@@ -416,195 +519,151 @@ void spaFusedScatter() {
   }
 }
 
-// ---- Bounce X: 2 rows x 256 px per workgroup (32x2 threads, 8 px per thread) -----------
-// Register sliding window: per offset a thread loads 2 new values for its 8 outputs; the sum
-// per output is still center + sum_o (left_o + right_o) * w_o in offset order.
-const int kBxPerThread = 8;
-const int kBxSpan = 256;
+// Bounce X planes, blocked layout: plane k, row y, block of 8 pixels xb -> 24 floats
+// (8 r, 8 g, 8 b). The X pass writes whole 32-byte sectors per channel, the Y pass reads 8
+// consecutive floats per channel for 8 neighbouring columns.
+uint spaPlaneBlocksPerRow() {
+  return (params.width + 7u) >> 3u;
+}
+
+uint spaPlaneBlockBase(uint k, uint y, uint xb) {
+  return ((k * params.height + y) * spaPlaneBlocksPerRow() + xb) * 24u;
+}
+
+// ---- Bounce X: 2 rows x 512 px per workgroup (64x2 threads, 8 px per thread) -----------
+const int kBxSpan = 512;
+const int kBxThreadsX = 64;
 const int kBxRows = 2;
-const int kBxRMax = 128;  // the renderer uses the legacy passes above this radius
+const int kBxRMax = 88;  // the renderer uses the legacy passes above this radius
 const int kBxStrip = kBxSpan + 2 * kBxRMax;
 const int kBxStripPadded = kBxStrip + kBxStrip / 8;
-const int kBxStageStride = kBxPerThread * 3 + 1;  // padded: conflict-free stores
-shared float spaBxStrip[kBxRows * 3 * kBxStripPadded];
-shared float spaBxStage[kBxRows * 32 * kBxStageStride];
+const int kBxSharedFloats = kBxRows * 3 * kBxStripPadded;  // 4644 (in spaShared)
 
 int spaBxPad(int position) {
-  return position + (position >> 3);
+  return position + (position >> 3);  // 8 floats per lane apart -> stride 9: no bank conflicts
 }
 
 vec3 spaBxLoad(int rowBase, int position) {
   const int p = rowBase + spaBxPad(position);
-  return vec3(spaBxStrip[p], spaBxStrip[p + kBxStripPadded], spaBxStrip[p + 2 * kBxStripPadded]);
+  return vec3(spaShared[p], spaShared[p + kBxStripPadded], spaShared[p + 2 * kBxStripPadded]);
 }
 
 void spaFusedBounceX() {
   const int tx = int(gl_LocalInvocationID.x);
   const int row = int(gl_LocalInvocationID.y);
-  const int x0 = int(params.activeOriginX) + int(gl_WorkGroupID.x) * kBxSpan;
+  // Threads own whole 8-pixel blocks of the plane layout, so the span starts on a block.
+  const int x0 = int(params.activeOriginX & ~7u) + int(gl_WorkGroupID.x) * kBxSpan;
   const int y = int(params.activeOriginY) + int(gl_WorkGroupID.y) * kBxRows + row;
   const bool rowValid = y - int(params.activeOriginY) < int(spaActiveHeight()) && y < int(params.height);
-  const uint loadY = safeIndex(y, params.height);
+  const uint loadRowBase = safeIndex(y, params.height) * params.width;
 
-  SpaGauss g[3];
-  g[0] = spaGauss(spaHalationSigma(kSigmaBounce, 0u), kBxRMax);
-  g[1] = spaGauss(spaHalationSigma(kSigmaBounce, 1u), kBxRMax);
-  g[2] = spaGauss(spaHalationSigma(kSigmaBounce, 2u), kBxRMax);
-  const int apron = max(max(g[0].radius, g[1].radius), g[2].radius);
+  int apron = 0;
+  [[unroll]] for (int k = 0; k < 3; ++k) {
+    apron = max(apron, spaGauss(spaHalationSigma(kSigmaBounce, uint(k)), kBxRMax).radius);
+  }
   const int rowBase = row * 3 * kBxStripPadded;
-  for (int i = tx; i < kBxSpan + 2 * apron; i += 32) {
-    const uint sx = safeIndex(x0 - apron + i, params.width);
-    const vec3 value = loadIn0Pixel(loadY * params.width + sx).rgb;
+  for (int i = tx; i < kBxSpan + 2 * apron; i += kBxThreadsX) {
+    const vec3 value = loadIn0Pixel(loadRowBase + safeIndex(x0 - apron + i, params.width)).rgb;
     const int p = rowBase + spaBxPad(i);
-    spaBxStrip[p] = value.r;
-    spaBxStrip[p + kBxStripPadded] = value.g;
-    spaBxStrip[p + 2 * kBxStripPadded] = value.b;
+    spaShared[p] = value.r;
+    spaShared[p + kBxStripPadded] = value.g;
+    spaShared[p + 2 * kBxStripPadded] = value.b;
   }
   barrier();
 
-  const uint planeStride = params.width * params.height * 3u;
-  const int p0 = apron + tx * kBxPerThread;
-  const int stageBase = row * 32 * kBxStageStride;
-  for (int k = 0; k < 3; ++k) {
-    vec3 value[kBxPerThread];
-    for (int i = 0; i < kBxPerThread; ++i) {
+  const int xFirst = x0 + tx * 8;
+  if (!rowValid || xFirst >= int(params.width) ||
+      xFirst + 8 <= int(params.activeOriginX) ||
+      xFirst - int(params.activeOriginX) >= int(spaActiveWidth())) {
+    return;
+  }
+  const int p0 = apron + tx * 8;
+  const uint xb = uint(xFirst) >> 3u;
+  [[unroll]] for (int k = 0; k < 3; ++k) {
+    const SpaGauss g = spaGauss(spaHalationSigma(kSigmaBounce, uint(k)), kBxRMax);
+    vec3 value[8];
+    for (int i = 0; i < 8; ++i) {
       value[i] = spaBxLoad(rowBase, p0 + i);
     }
-    if (!g[k].identity) {
-      vec3 left[kBxPerThread];
-      vec3 right[kBxPerThread];
-      left[0] = spaBxLoad(rowBase, p0 - 1);
-      for (int i = 1; i < kBxPerThread; ++i) {
-        left[i] = value[i - 1];
-      }
-      for (int i = 0; i < kBxPerThread - 1; ++i) {
-        right[i] = value[i + 1];
-      }
-      right[kBxPerThread - 1] = spaBxLoad(rowBase, p0 + kBxPerThread);
-      vec3 weightSum = vec3(1.0);
-      vec3 weight = g[k].weight;
-      vec3 ratio = g[k].ratio;
-      for (int offset = 1; offset <= g[k].radius; ++offset) {
-        if (offset > 1) {
-          for (int i = kBxPerThread - 1; i > 0; --i) {
-            left[i] = left[i - 1];
-          }
-          left[0] = spaBxLoad(rowBase, p0 - offset);
-          for (int i = 0; i < kBxPerThread - 1; ++i) {
-            right[i] = right[i + 1];
-          }
-          right[kBxPerThread - 1] = spaBxLoad(rowBase, p0 + kBxPerThread - 1 + offset);
-        }
-        for (int i = 0; i < kBxPerThread; ++i) {
-          const vec3 samplePair = left[i] + right[i];
-          value[i] += samplePair * weight;
-        }
-        weightSum += 2.0 * weight;
-        weight *= ratio;
-        ratio *= g[k].ratioStep;
-      }
-      for (int i = 0; i < kBxPerThread; ++i) {
-        value[i] /= max(weightSum, vec3(1.0e-8));
-      }
+    if (!g.identity) {
+      SPA_RING_BLUR8(vec3, g.radius, g.weight, g.ratio, g.ratioStep, spaBxLoad(rowBase, p0 - offset), spaBxLoad(rowBase, p0 + 7 + offset))
     }
-    // Stage through shared memory so the plane writes are coalesced.
-    barrier();
-    for (int i = 0; i < kBxPerThread; ++i) {
-      const int s = stageBase + tx * kBxStageStride + i * 3;
-      spaBxStage[s] = value[i].r;
-      spaBxStage[s + 1] = value[i].g;
-      spaBxStage[s + 2] = value[i].b;
-    }
-    barrier();
-    if (rowValid) {
-      const uint planeBase = uint(k) * planeStride + uint(y) * params.width * 3u;
-      for (int j = tx; j < kBxSpan * 3; j += 32) {
-        const int pixel = j / 3;
-        const int x = x0 + pixel;
-        if (x - int(params.activeOriginX) < int(spaActiveWidth()) && x < int(params.width)) {
-          const int thread = pixel / kBxPerThread;
-          const int s = stageBase + thread * kBxStageStride + (j - thread * kBxPerThread * 3);
-          spaBuf1f[planeBase + uint(x0) * 3u + uint(j)] = spaBxStage[s];
-        }
-      }
-    }
+    const uint base = spaPlaneBlockBase(uint(k), uint(y), xb) >> 2u;
+    buf1[base] = vec4(value[0].r, value[1].r, value[2].r, value[3].r);
+    buf1[base + 1u] = vec4(value[4].r, value[5].r, value[6].r, value[7].r);
+    buf1[base + 2u] = vec4(value[0].g, value[1].g, value[2].g, value[3].g);
+    buf1[base + 3u] = vec4(value[4].g, value[5].g, value[6].g, value[7].g);
+    buf1[base + 4u] = vec4(value[0].b, value[1].b, value[2].b, value[3].b);
+    buf1[base + 5u] = vec4(value[4].b, value[5].b, value[6].b, value[7].b);
   }
 }
 
-// ---- Bounce Y + resolve: 32 columns x 64 rows per workgroup (32x8 threads, 8 rows each) --
-const int kByPerThread = 8;
+// ---- Bounce Y + resolve: one 8-column plane block x 256 rows per workgroup ----------------
+// 8x32 threads (8 columns x 32 groups of 8 rows). Per component and channel the column strip
+// (rows clamp(y0 - apron .. y0 + 256 + apron)) is staged in shared memory and a scalar
+// register ring runs along y (channels are independent in the upstream vec3 arithmetic).
+const int kBySpan = 256;
+const int kByRMax = 88;  // the renderer uses the legacy passes above this radius
+const int kByRows = kBySpan + 2 * kByRMax;
+const int kBySharedFloats = (kByRows + kByRows / 8) * 8;  // 3888: one padding row per 8
 
-vec3 spaPlaneLoad(uint planeBase, int x, int y) {
-  const uint p = planeBase + (safeIndex(y, params.height) * params.width + uint(x)) * 3u;
-  return vec3(spaBuf1f[p], spaBuf1f[p + 1u], spaBuf1f[p + 2u]);
+int spaByIndex(int row, int col) {
+  return (row + (row >> 3)) * 8 + col;
 }
 
 void spaFusedBounceY() {
-  const int x = int(params.activeOriginX) + int(gl_GlobalInvocationID.x);
-  if (x - int(params.activeOriginX) >= int(spaActiveWidth()) || x >= int(params.width)) {
-    return;
-  }
-  const int y0 = int(params.activeOriginY) + int(gl_GlobalInvocationID.y) * kByPerThread;
-  const uint planeStride = params.width * params.height * 3u;
-  vec3 accum[kByPerThread];
-  for (int i = 0; i < kByPerThread; ++i) {
+  const int lid = int(gl_LocalInvocationIndex);
+  const int threads = int(gl_WorkGroupSize.x * gl_WorkGroupSize.y);
+  const int col = int(gl_LocalInvocationID.x);
+  const int group = int(gl_LocalInvocationID.y);
+  const uint xb = (params.activeOriginX >> 3u) + gl_WorkGroupID.x;
+  const int x = int(xb) * 8 + col;
+  const int yBase = int(params.activeOriginY) + int(gl_WorkGroupID.y) * kBySpan;
+  const uint rowStride = spaPlaneBlocksPerRow() * 24u;
+
+  vec3 accum[8];
+  for (int i = 0; i < 8; ++i) {
     accum[i] = vec3(0.0);
   }
-  for (int k = 0; k < 3; ++k) {
-    const SpaGauss g = spaGauss(spaHalationSigma(kSigmaBounce, uint(k)), 256);
-    const uint planeBase = uint(k) * planeStride;
-    vec3 value[kByPerThread];
-    for (int i = 0; i < kByPerThread; ++i) {
-      value[i] = spaPlaneLoad(planeBase, x, y0 + i);
-    }
-    if (!g.identity) {
-      vec3 up[kByPerThread];
-      vec3 down[kByPerThread];
-      up[0] = spaPlaneLoad(planeBase, x, y0 - 1);
-      for (int i = 1; i < kByPerThread; ++i) {
-        up[i] = value[i - 1];
+  [[unroll]] for (int k = 0; k < 3; ++k) {
+    const SpaGauss g = spaGauss(spaHalationSigma(kSigmaBounce, uint(k)), kByRMax);
+    const float componentWeight = pow(0.5, float(k)) / 1.75;
+    const int apron = g.radius;
+    const int p0 = apron + group * 8;
+    [[unroll]] for (int c = 0; c < 3; ++c) {
+      const uint channelBase = spaPlaneBlockBase(uint(k), 0u, xb) + uint(c) * 8u;
+      barrier();
+      for (int index = lid; index < (kBySpan + 2 * apron) * 8; index += threads) {
+        const int row = index >> 3;
+        spaShared[spaByIndex(row, index & 7)] =
+          spaBuf1f[channelBase + safeIndex(yBase - apron + row, params.height) * rowStride + uint(index & 7)];
       }
-      for (int i = 0; i < kByPerThread - 1; ++i) {
-        down[i] = value[i + 1];
+      barrier();
+      float value[8];
+      for (int i = 0; i < 8; ++i) {
+        value[i] = spaShared[spaByIndex(p0 + i, col)];
       }
-      down[kByPerThread - 1] = spaPlaneLoad(planeBase, x, y0 + kByPerThread);
-      vec3 weightSum = vec3(1.0);
-      vec3 weight = g.weight;
-      vec3 ratio = g.ratio;
-      for (int offset = 1; offset <= g.radius; ++offset) {
-        if (offset > 1) {
-          for (int i = kByPerThread - 1; i > 0; --i) {
-            up[i] = up[i - 1];
-          }
-          up[0] = spaPlaneLoad(planeBase, x, y0 - offset);
-          for (int i = 0; i < kByPerThread - 1; ++i) {
-            down[i] = down[i + 1];
-          }
-          down[kByPerThread - 1] = spaPlaneLoad(planeBase, x, y0 + kByPerThread - 1 + offset);
-        }
-        for (int i = 0; i < kByPerThread; ++i) {
-          const vec3 samplePair = up[i] + down[i];
-          value[i] += samplePair * weight;
-        }
-        weightSum += 2.0 * weight;
-        weight *= ratio;
-        ratio *= g.ratioStep;
+      if (!g.identity) {
+        SPA_RING_BLUR8(float, g.radius, g.weight[c], g.ratio[c], g.ratioStep[c],
+          spaShared[spaByIndex(p0 - offset, col)], spaShared[spaByIndex(p0 + 7 + offset, col)])
       }
-      for (int i = 0; i < kByPerThread; ++i) {
-        value[i] /= max(weightSum, vec3(1.0e-8));
+      for (int i = 0; i < 8; ++i) {
+        accum[i][c] = accum[i][c] + componentWeight * value[i];
       }
     }
-    const float weight = pow(0.5, float(k)) / 1.75;
-    for (int i = 0; i < kByPerThread; ++i) {
-      accum[i] = accum[i] + weight * value[i];
-    }
+  }
+
+  if (x < int(params.activeOriginX) || x - int(params.activeOriginX) >= int(spaActiveWidth()) ||
+      x >= int(params.width)) {
+    return;
   }
   const vec3 amount = max(vec3(
     f(kFrameHalationStrengthR),
     f(kFrameHalationStrengthG),
     f(kFrameHalationStrengthB)
   ), vec3(0.0)) * max(f(kFrameHalationAmount), 0.0);
-  for (int i = 0; i < kByPerThread; ++i) {
+  const int y0 = yBase + group * 8;
+  for (int i = 0; i < 8; ++i) {
     const int y = y0 + i;
     if (y - int(params.activeOriginY) >= int(spaActiveHeight()) || y >= int(params.height)) {
       break;
@@ -620,7 +679,7 @@ void spaFusedBounceY() {
 // max(0, max3(rgb)) over the whole buffer; for non-negative floats the uint order of the bits
 // is the float order, so atomicMax on the bits gives the serial chunk loop's maximum exactly
 // (NaN and negatives never raise it there either).
-shared uint spaBoostReduce[256];
+// workgroup reduction in spaSharedU (256 uints)
 
 void spaBoostMaxReduce() {
   const uint lid = gl_LocalInvocationIndex;
@@ -631,16 +690,16 @@ void spaBoostMaxReduce() {
     const float value = max3(loadIn0Pixel(index).rgb);
     best = max(best, value > 0.0 ? floatBitsToUint(value) : 0u);
   }
-  spaBoostReduce[lid] = best;
+  spaSharedU[lid] = best;
   barrier();
   for (uint s = 128u; s > 0u; s >>= 1u) {
     if (lid < s) {
-      spaBoostReduce[lid] = max(spaBoostReduce[lid], spaBoostReduce[lid + s]);
+      spaSharedU[lid] = max(spaSharedU[lid], spaSharedU[lid + s]);
     }
     barrier();
   }
   if (lid == 0u) {
-    atomicMax(spaBuf1u[0], spaBoostReduce[0]);
+    atomicMax(spaBuf1u[0], spaSharedU[0]);
   }
 }
 
