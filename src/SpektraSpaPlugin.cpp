@@ -257,6 +257,9 @@ bool ensureBridge(Instance *d) {
     d->initOk = d->bridge->init(error);
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     if (d->initOk) {
+        // SCRATCH consumes the output FBO in the same GL stream, so no glFinish is needed
+        // after the copy-out (copyOutMs/totalMs then measure CPU enqueue for that step).
+        d->bridge->setFinishAfterCopyOut(false);
         if (d->log) d->log->LogInfo("SpektraFilm: GPU bridge ready on %s (%.0f ms)",
                                     d->bridge->deviceDescription().c_str(), ms);
     } else {
