@@ -3138,6 +3138,12 @@ struct VulkanRenderer::Impl {
     } else {
       diffusionGroupSize = 4u;
     }
+    // SPA-EXT begin: diffusion group size 4 by default (exact: same per-pixel fp32 order, fewer
+    // passes; only the legacy blur path uses it). The env var still selects 1/2/4.
+    if (envStringAny({"SPEKTRAFILM_VULKAN_DIFFUSION_GROUP_SIZE", "SPEKTRAFILM_DIFFUSION_GROUP_SIZE"}, "").empty()) {
+      diffusionGroupSize = 4u;
+    }
+    // SPA-EXT end
     blurBackend = envStringAny(
       {"SPEKTRAFILM_VULKAN_BLUR_BACKEND", "SPEKTRAFILM_BLUR_BACKEND"},
       "custom"

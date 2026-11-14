@@ -140,3 +140,13 @@ profiler, no render change), before any optimisation. It builds the separate
 (device mode) and through the unchanged CPU path; at 1080p, UHD and 1001x517, core and the
 full pipeline, with and without auto exposure, the outputs are bit-identical (max abs
 diff 0) and the auto-exposure EV matches exactly.
+
+## Diffusion / DIR optimisation (2026-11-14, branch `opt-diffusion`)
+
+Speed-only changes to the camera/print diffusion and DIR coupler passes; the look is the
+reference look (gate: `camera_diffusion`, `print_diffusion`, `dir` cases). Blocks are marked
+`// SPA-EXT begin` / `// SPA-EXT end` in `src/SpektraVulkanRenderer.cpp`.
+
+1. `Impl::Impl()`, after the upstream `SPEKTRAFILM_VULKAN_DIFFUSION_GROUP_SIZE` parse: default
+   group size 4 instead of 2 when the env var is unset (exact: same per-pixel fp32 order, fewer
+   passes). Only the legacy diffusion path uses the group size.
