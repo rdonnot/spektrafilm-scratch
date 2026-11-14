@@ -2277,7 +2277,7 @@ SpaGrainPlan spaMakeGrainPlan(
   const float finalSigma = std::max(params.grainFinalBlurUm, 0.0f) * grainFormatScale / std::max(filmPixelSizeUm, 1.0e-6f);
   const bool finalActive = !(finalSigma <= 0.0f || (!sublayers && finalSigma <= 0.4f));
   const int finalRadius = std::max(std::min(static_cast<int>(std::ceil(3.0f * finalSigma)), 64), 0);
-  plan.densityTile = false && blurRecurrence && (!finalActive || finalRadius <= static_cast<int>(kSpaGrainDensityTileMaxRadius));
+  plan.densityTile = blurRecurrence && (!finalActive || finalRadius <= static_cast<int>(kSpaGrainDensityTileMaxRadius));
 
   plan.needLayerA = !plan.fused;
   plan.needLayerB = !plan.fused && !plan.layerBlurSkip;
