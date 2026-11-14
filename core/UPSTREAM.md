@@ -179,7 +179,8 @@ reference look (gate: `camera_diffusion`, `print_diffusion`, `dir` cases). Block
 3. `src/SpektraVulkanRenderer.cpp` blocks:
    - after `makeDirCorrectedDensityCurves()`: `spaDiffusionDirLegacyBlur()`, table structs
      (`SpaBlurEntryGpu`, `SpaBlurTablesGpu`, std430 mirror of the shaders), `SpaBlurPlan`,
-     `spaAppendGaussianWeights()`, `buildSpaDiffusionPlan()`, `buildSpaDirPlan()`;
+     `spaAppendGaussianWeights()`, `spaBuildLevelPlan()`, `buildSpaDiffusionPlan()`,
+     `buildSpaDirPyramidPlan()`, `buildSpaDirPlan()`;
    - `VulkanSharedBackend`: members (after the device I/O block), `spaCreateOpPipeline()`,
      `spaCreateBlurFastPipelines()` / `spaDestroyBlurFastPipelines()` (after
      `createComputePipeline()`), the create call before the final `return` of
@@ -198,4 +199,36 @@ reference look (gate: `camera_diffusion`, `print_diffusion`, `dir` cases). Block
      `if (fast) {...} else {legacy}` (two blocks each, open and close; the raw-to-log dispatch gets
      an `if (!spaDiffusionFast)` prefix).
    Profiler pass names: diffusion `op14` pyramid, `op15` blur_x, `op16` blur_y; DIR `op7` blur_x,
-   `op8` blur_y_redevelop, `op9` direct; `c` = table entry.
+   `op8` blur_y, `op9` direct, `op10` redevelop, `op11` correction (pyramid tail, whose diffusion-
+   pipeline passes show as `dir/op14-16`); `c` = table entry. `tests/SpektraTestCases.h` names them.
+   Not updated: the static pass list / `diagnostics.passCount` estimate (only used when the GPU
+   profiler is off) still describes the legacy passes.
+
+Env switches (all read per render): `SPEKTRAFILM_VULKAN_BLUR_IMPL=legacy` (legacy passes),
+`SPEKTRAFILM_VULKAN_DIFFUSION_CHUNK=1..4` (full-resolution components per pass, default 4; the
+shader holds at most 4: 6 measured 0.3 ms faster per instance at UHD for +190 MB),
+`SPEKTRAFILM_VULKAN_DIR_TAIL=exact|pyramid2|pyramid4|pyramid`.
+
+Test helper: `SpektraBridgeHarness --profile ... --compare-env NAME=VALUE` renders the profile
+configuration on the CPU path with the current environment and with NAME=VALUE and prints max abs
+(and where), mean abs and PSNR.
+
+Verification (2026-11-14, RTX 5080 Laptop, driver 595.79):
+
+- Full gate: 62 of 62 checks PASS. `camera_diffusion` max abs 1.24e-4 / 137.6 dB,
+  `print_diffusion` 2.47e-5 / 146.7 dB, `dir` 3.95e-4 / 130.6 dB (worst of synthetic/portrait,
+  t0/t1); `all_production` <= 4.3e-4, >= 127.6 dB; `uhd_all_production` 3.46e-3 (0.88/255),
+  122.6 dB; `all_synthesis` passes on grain stats (hp std ratio 1.0000, spectrum 0.0 %, blurred
+  >= 101.8 dB) with a local max abs up to 0.27: grain synthesis turns 1e-7 input differences into
+  individual grain flips; every case without grain synthesis passes the deterministic rule.
+- vs `SPEKTRAFILM_VULKAN_BLUR_IMPL=legacy` (harness synthetic plate, CPU path): 3843x2157
+  camera diffusion 140.3 dB, print diffusion 130.2 dB, DIR 123.8 dB (max abs 1.1e-3 at an
+  interior near-black pixel); same with `SPEKTRAFILM_VULKAN_TILE_MODE=tiled`; DIR without
+  blur bit-exact, DIR without tail 133 dB.
+- GPU ms (bridge, all effects + production grain), legacy group size 2 -> fast:
+  UHD frame 92.1 -> 67.4, camera diffusion 14.2 -> 6.6, print diffusion 14.9 -> 6.6,
+  DIR 14.3 -> 5.0; HD frame 21.3 -> 16.8, camera 3.8 -> 2.1, print 3.7 -> 2.1, DIR 2.1 -> 0.8.
+- VRAM (transientCachedBytes, UHD all effects): 4271 -> 3796 MB. Diffusion + DIR temporaries:
+  legacy 2 vec4 temp planes + accumulator + 5 half-size vec4 downsample planes + DIR A/B/C
+  (918 MiB) -> 4 packed rgb planes shared by diffusion and DIR + pyramid + level sums (442 MiB).
+
