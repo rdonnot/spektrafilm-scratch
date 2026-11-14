@@ -1142,6 +1142,58 @@ float productionLayerFromInterp(float interpLayerDensity, uint layer, uint chann
   return particleDevelopedDensity(max(layerDensity, 0.0), layerDensityMax, particles, uniformity, 1.0, particleSeed);
 }
 
+// Step 4: the per-component constants of productionLayerFromInterp / particleDevelopedDensity,
+// computed once per work group (threads 0-8, same expressions) into shared memory.
+const uint kGrainConstFloats = 6u;
+
+void storeGrainComponentConstants(uint base, uint component) {
+  const uint layer = component / 3u;
+  const uint channel = component - layer * 3u;
+  const float pixelArea = max(f(kFrameFilmPixelSizeUm) * f(kFrameFilmPixelSizeUm), 1.0e-6);
+  const float densityMin = channelDensityMin(channel);
+  const float densityMaxTotal = layerDensityMaxTotal(channel);
+  const float layerMax = max(densityCurveLayerMaxima[layer * 3u + channel], 0.0);
+  const float layerFraction = layerMax / densityMaxTotal;
+  const float layerDensityMin = layerFraction * densityMin;
+  const float layerDensityMax = max(layerMax + layerDensityMin, 1.0e-6);
+  const float particleArea = max(
+    f(kFrameGrainParticleAreaUm2) * channelParticleScale(channel) * layerParticleScale(layer),
+    1.0e-4
+  );
+  const float particles = max(pixelArea * layerFraction / particleArea, 1.0e-3);
+  const float safeDensityMax = max(layerDensityMax, 1.0e-6);
+  const float safeParticles = max(particles, 1.0e-3);
+  const uint at = base + component * kGrainConstFloats;
+  grainShared[at] = layerFraction;
+  grainShared[at + 5u] = densityMin;
+  grainShared[at + 1u] = safeDensityMax;
+  grainShared[at + 2u] = safeParticles;
+  grainShared[at + 3u] = safeDensityMax / safeParticles;
+  grainShared[at + 4u] = sqrt(particleArea);
+}
+
+// productionLayerFromInterp + particleDevelopedDensity with the constants from shared memory.
+float productionLayerFromShared(float interpLayerDensity, uint layer, uint channel, vec2 filmUm, uint baseSeed, uint constBase) {
+  const uint at = constBase + (layer * 3u + channel) * kGrainConstFloats;
+  // same expression as productionLayerFromInterp (the compiler contracts it to one FMA there)
+  const float layerDensity = interpLayerDensity + grainShared[at] * grainShared[at + 5u];
+  const uint seed = filmCellSeed(
+    filmUm,
+    grainShared[at + 4u],
+    baseSeed ^ (channel * 0x85ebca6bu) ^ (layer * 0xc2b2ae35u)
+  );
+  const float safeDensityMax = grainShared[at + 1u];
+  const float safeParticles = grainShared[at + 2u];
+  const float uniformity = channelUniformity(channel);
+  const float probability = clamp(max(layerDensity, 0.0) / safeDensityMax, 1.0e-6, 1.0 - 1.0e-6);
+  const float saturation = max(1.0 - probability * uniformity * (1.0 - 1.0e-6), 1.0e-6);
+  const float expectedSeeds = safeParticles / saturation;
+  const float expectedDeveloped = expectedSeeds * probability;
+  const float variance = max(expectedSeeds * probability, 1.0e-6);
+  const float developed = clamp(expectedDeveloped + sqrt(variance) * gaussian(seed) * 1.0, 0.0, expectedSeeds);
+  return developed * grainShared[at + 3u] * saturation;
+}
+
 // The 9 unblurred layer values of op 1 (component = layer * 3 + channel) for one pixel.
 void productionComponents(vec3 filmDensityCmy, vec2 filmUm, uint baseSeed, inout float values[9]) {
   if (u(kFrameIntGrainSublayersEnabled) == 0u) {
@@ -1207,6 +1259,37 @@ void productionFused(uvec2 pixel, uint index, uint baseSeed) {
   storeDestinationPixel(index, vec4(resolveProductionLayers(values, index, filmUm, baseSeed), source.a));
 }
 
+bool grainTileThreadActive(out uvec2 pixel);
+
+// Op 14 with the per-component constants in shared memory (fused pipeline, 54 shared floats).
+void productionFusedShared(uint baseSeed) {
+  const uint lid = gl_LocalInvocationIndex;
+  if (lid < 9u) {
+    storeGrainComponentConstants(0u, lid);
+  }
+  memoryBarrierShared();
+  barrier();
+  uvec2 pixel;
+  if (!grainTileThreadActive(pixel)) {
+    return;
+  }
+  const uint index = pixel.y * params.width + pixel.x;
+  if (u(kFrameIntGrainSublayersEnabled) == 0u) {
+    productionFused(pixel, index, baseSeed);
+    return;
+  }
+  const vec4 source = loadSourcePixel(index);
+  const vec2 filmUm = outputPixelFilmUm(pixel);
+  float values[9];
+  for (uint channel = 0u; channel < 3u; ++channel) {
+    const vec3 layers = interpDensityLayers3(channelComponent(source.rgb, channel), channel);
+    for (uint layer = 0u; layer < 3u; ++layer) {
+      values[layer * 3u + channel] = productionLayerFromShared(layers[int(layer)], layer, channel, filmUm, baseSeed, 0u);
+    }
+  }
+  storeDestinationPixel(index, vec4(resolveProductionLayers(values, index, filmUm, baseSeed), source.a));
+}
+
 uvec2 grainTileOrigin() {
   return uvec2(params.activeOriginX, params.activeOriginY) + gl_WorkGroupID.xy * uvec2(kGrainTileWidth, kGrainTileHeight);
 }
@@ -1222,7 +1305,7 @@ bool grainTileThreadActive(out uvec2 pixel) {
 // Ops 1 + 2 + 3 + 7 (+ inline 4) in one pass: the unblurred layers of the work group plus an apron
 // of R pixels are regenerated into shared memory (the noise is a pure function of the clamped
 // pixel), blurred in X then Y with the recurrence weights of layerBlurX/Y, and resolved.
-// Shared layout: [9][T] layers, [9][32 * TH] X-blurred, [9][5] blur info.
+// Shared layout: [9][T] layers, [9][32 * TH] X-blurred, [9][5] blur info, [9][6] constants.
 void productionFusedTile(uint baseSeed) {
   const int radius = int(u(kFrameIntGrainLayerTileRadius));
   const uint tileW = kGrainTileWidth + 2u * uint(radius);
@@ -1245,7 +1328,10 @@ void productionFusedTile(uint baseSeed) {
     grainShared[infoBase + lid * 5u + 2u] = info.ratioStep;
     grainShared[infoBase + lid * 5u + 3u] = info.invWeightSum;
     grainShared[infoBase + lid * 5u + 4u] = copy ? -1.0 : float(min(int(info.radius), radius));
+    storeGrainComponentConstants(infoBase + 45u, lid);
   }
+  memoryBarrierShared();
+  barrier();
   // one item = one tile entry and one channel (its three layers share the curve search): the
   // 3 * T items spread evenly over the 256 threads
   for (uint item = lid; item < 3u * tileCount; item += kGrainTileThreads) {
@@ -1265,7 +1351,7 @@ void productionFusedTile(uint baseSeed) {
       const vec3 layers = interpDensityLayers3(channelComponent(cmy, channel), channel);
       for (uint layer = 0u; layer < 3u; ++layer) {
         grainShared[(layer * 3u + channel) * tileCount + i] =
-          productionLayerFromInterp(layers[int(layer)], layer, channel, filmUm, baseSeed);
+          productionLayerFromShared(layers[int(layer)], layer, channel, filmUm, baseSeed, infoBase + 45u);
       }
     }
   }
@@ -1423,6 +1509,10 @@ void main() {
     productionFusedTile(u(kFrameIntGrainSeed) ^ u(kFrameIntGrainFrameSeed));
     return;
   }
+  if (params.operation == kOpProductionFused) {
+    productionFusedShared(u(kFrameIntGrainSeed) ^ u(kFrameIntGrainFrameSeed));
+    return;
+  }
   if (params.operation == kOpDensityTile) {
     densityTile(params._pad1 != 0u);
     return;
@@ -1447,13 +1537,6 @@ void main() {
     storeDestinationPixel(index, vec4(applyGrainControls(source.rgb, grained), source.a));
     return;
   }
-
-  // SPA-EXT begin: fused production grain (ops 1 + 7, inline micro structure)
-  if (params.operation == kOpProductionFused) {
-    productionFused(gid3.xy, index, baseSeed);
-    return;
-  }
-  // SPA-EXT end
 
   if (params.operation == kOpProductionLayers) {
     if (gid3.z >= 9u) {

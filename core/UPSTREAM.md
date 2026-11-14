@@ -192,3 +192,11 @@ The legacy multi-pass grain chain stays selectable with `SPEKTRAFILM_VULKAN_GRAI
 - `tests/GrainCompare.cpp` (`SpektraGrainCompare`, CMake block before the params check): renders one
   grain configuration (display or film-density output, optional grain parameter overrides) for
   pixel A/B of `SPEKTRAFILM_VULKAN_GRAIN_IMPL=legacy` against the current path.
+- Step 4 (shader): `storeGrainComponentConstants` / `productionLayerFromShared`: the 9 components'
+  constants (layer fraction, density min, safe density max, safe particle count, their ratio, cell
+  size) are computed once per work group by threads 0-8 with the same expressions and read from
+  shared memory; `productionFusedShared` (op 14, now run at the top of `main()` because of the
+  barrier) and op 16 use them. `interp + fraction * densityMin` stays one expression so the
+  compiler contracts it the same way as upstream (bit-exact).
+- Step 4 (renderer): a third specialised pipeline `grainFusedPipeline` (54 shared floats) for op 14
+  (constant `kSpaGrainFusedSharedFloats`, created/destroyed/copied like the tile pipelines).

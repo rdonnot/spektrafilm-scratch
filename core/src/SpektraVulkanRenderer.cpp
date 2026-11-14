@@ -1193,7 +1193,9 @@ constexpr uint32_t kGrainSpaOpProductionFusedTile = 16u;
 constexpr uint32_t kSpaGrainLayerTileMaxRadius = 4u;
 constexpr uint32_t kSpaGrainDensityTileMaxRadius = 8u;
 // layer tile: 9 * (32 + 2R)(8 + 2R) + 9 * 32 * (8 + 2R) + 45 floats at R = 4
-constexpr uint32_t kSpaGrainLayerTileSharedFloats = 9u * 40u * 16u + 9u * 32u * 16u + 45u;
+constexpr uint32_t kSpaGrainLayerTileSharedFloats = 9u * 40u * 16u + 9u * 32u * 16u + 45u + 54u;
+// fused production op 14: per-component constants only (9 x 6 floats)
+constexpr uint32_t kSpaGrainFusedSharedFloats = 54u;
 // density tile: 4 * (32 + 2r)(8 + 2r) + 4 * 32 * (8 + 2r) floats at r = 8
 constexpr uint32_t kSpaGrainDensityTileSharedFloats = 4u * 48u * 24u + 4u * 32u * 24u;
 constexpr uint32_t kSpaFrameIntGrainMicroMode = 29u;
@@ -1521,6 +1523,7 @@ struct VulkanSharedBackend {
   // SPA-EXT begin: grain optimisation, shared-memory tile pipelines (same module, specialised shared size)
   VkPipeline grainLayerTilePipeline = VK_NULL_HANDLE;
   VkPipeline grainDensityTilePipeline = VK_NULL_HANDLE;
+  VkPipeline grainFusedPipeline = VK_NULL_HANDLE;
   // SPA-EXT end
   uint64_t transientBudgetBytes = 0;
   // SPA-EXT begin: device I/O capabilities of the shared device
@@ -1975,7 +1978,8 @@ private:
            createComputePipeline(grainShaderModule, corePipelineLayout, grainPipeline) &&
            // SPA-EXT begin: grain optimisation tile pipelines (shared floats: layer tile R <= 4, density tile r <= 8)
            createComputePipelineSpecU32(grainShaderModule, corePipelineLayout, kSpaGrainLayerTileSharedFloats, grainLayerTilePipeline) &&
-           createComputePipelineSpecU32(grainShaderModule, corePipelineLayout, kSpaGrainDensityTileSharedFloats, grainDensityTilePipeline);
+           createComputePipelineSpecU32(grainShaderModule, corePipelineLayout, kSpaGrainDensityTileSharedFloats, grainDensityTilePipeline) &&
+           createComputePipelineSpecU32(grainShaderModule, corePipelineLayout, kSpaGrainFusedSharedFloats, grainFusedPipeline);
            // SPA-EXT end
   }
 
@@ -2019,6 +2023,10 @@ private:
       if (grainDensityTilePipeline != VK_NULL_HANDLE) {
         vkDestroyPipeline(device, grainDensityTilePipeline, nullptr);
         grainDensityTilePipeline = VK_NULL_HANDLE;
+      }
+      if (grainFusedPipeline != VK_NULL_HANDLE) {
+        vkDestroyPipeline(device, grainFusedPipeline, nullptr);
+        grainFusedPipeline = VK_NULL_HANDLE;
       }
       // SPA-EXT end
       if (scannerPostPipeline != VK_NULL_HANDLE) {
@@ -3106,6 +3114,7 @@ struct VulkanRenderer::Impl {
   // SPA-EXT begin: grain optimisation tile pipelines (owned by the backend)
   VkPipeline grainLayerTilePipeline = VK_NULL_HANDLE;
   VkPipeline grainDensityTilePipeline = VK_NULL_HANDLE;
+  VkPipeline grainFusedPipeline = VK_NULL_HANDLE;
   // SPA-EXT end
   CoreFrameResources coreFrame;
   StaticFilmResources staticFilm;
@@ -3675,6 +3684,7 @@ void VulkanRenderer::Impl::clearBackendAliases() {
   // SPA-EXT begin: grain optimisation tile pipelines
   grainLayerTilePipeline = VK_NULL_HANDLE;
   grainDensityTilePipeline = VK_NULL_HANDLE;
+  grainFusedPipeline = VK_NULL_HANDLE;
   // SPA-EXT end
   queueIndex = 0u;
 }
@@ -3719,6 +3729,7 @@ bool VulkanRenderer::Impl::attachBackend() {
   // SPA-EXT begin: grain optimisation tile pipelines
   grainLayerTilePipeline = backend->grainLayerTilePipeline;
   grainDensityTilePipeline = backend->grainDensityTilePipeline;
+  grainFusedPipeline = backend->grainFusedPipeline;
   // SPA-EXT end
   return createCommandPool();
 }
@@ -7131,7 +7142,7 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
       if (productionGrainPath && spaGrain.fusedTile) {
         dispatchGrainSpa(grainLayerTilePipeline, coreFrame.grainDescriptorSets[1], kGrainSpaOpProductionFusedTile, 0u);
       } else if (productionGrainPath && spaGrain.fused) {
-        dispatchGrainSpa(grainPipeline, coreFrame.grainDescriptorSets[1], kGrainSpaOpProductionFused, 0u);
+        dispatchGrainSpa(grainFusedPipeline, coreFrame.grainDescriptorSets[1], kGrainSpaOpProductionFused, 0u);
       } else {
         dispatchGrain(
           coreFrame.grainDescriptorSets[1],
