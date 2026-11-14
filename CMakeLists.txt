@@ -84,12 +84,14 @@ spektra_copy_resources(SpektraFilmSpa)
 if(EXISTS "${CMAKE_SOURCE_DIR}/tests/BridgeHarness.cpp")
     add_executable(SpektraBridgeHarness tests/BridgeHarness.cpp)
     target_link_libraries(SpektraBridgeHarness PRIVATE SpektraBridge)
-    if(EXISTS "${CMAKE_SOURCE_DIR}/src/SpaParams.cpp" AND EXISTS "${CMAKE_SOURCE_DIR}/tests/ParamsCheck.cpp")
-        add_executable(SpektraParamsCheck tests/ParamsCheck.cpp src/SpaParams.cpp)
-        target_include_directories(SpektraParamsCheck PRIVATE "${CMAKE_SOURCE_DIR}/src" "${SPA_INCLUDE_DIR}")
-        target_link_libraries(SpektraParamsCheck PRIVATE SpektraCore)
-    endif()
     spektra_copy_resources(SpektraBridgeHarness)
+endif()
+
+# ---- Control/parameter check against a fake SCRATCH Ctrl suite (no GPU) -----
+if(EXISTS "${CMAKE_SOURCE_DIR}/src/SpaParams.cpp" AND EXISTS "${CMAKE_SOURCE_DIR}/tests/ParamsCheck.cpp")
+    add_executable(SpektraParamsCheck tests/ParamsCheck.cpp src/SpaParams.cpp)
+    target_include_directories(SpektraParamsCheck PRIVATE "${CMAKE_SOURCE_DIR}/src" "${SPA_INCLUDE_DIR}")
+    target_link_libraries(SpektraParamsCheck PRIVATE SpektraCore)
 endif()
 
 # ---- Install into SCRATCH ---------------------------------------------------
