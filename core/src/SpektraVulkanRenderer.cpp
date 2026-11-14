@@ -5665,6 +5665,13 @@ bool VulkanRenderer::Impl::renderCoreBootstrap(
     } else {
       destroyScratchBuffer(coreFrame.grainLayerB);
     }
+  } else if (!spaGrain.legacy) {
+    // preview grain or no grain: the 9-component layer and micro structure buffers (2 x 300 MB +
+    // 2 x 133 MB at UHD) are not kept for a later production / synthesis frame
+    destroyScratchBuffer(coreFrame.grainMicroA);
+    destroyScratchBuffer(coreFrame.grainMicroB);
+    destroyScratchBuffer(coreFrame.grainLayerA);
+    destroyScratchBuffer(coreFrame.grainLayerB);
   }
   // SPA-EXT end
   if (frameParamsEnabled &&

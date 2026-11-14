@@ -200,3 +200,5 @@ The legacy multi-pass grain chain stays selectable with `SPEKTRAFILM_VULKAN_GRAI
   compiler contracts it the same way as upstream (bit-exact).
 - Step 4 (renderer): a third specialised pipeline `grainFusedPipeline` (54 shared floats) for op 14
   (constant `kSpaGrainFusedSharedFloats`, created/destroyed/copied like the tile pipelines).
+- Step 5 (renderer, allocation block): with preview grain or no grain the `grainLayerA/B` and
+  `grainMicroA/B` buffers are freed (upstream kept them cached after a production / synthesis frame).
