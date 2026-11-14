@@ -293,8 +293,14 @@ bool processFrame(Instance *d, _ACTION_GFX_PROCESS *p) {
 
     SpaTexHandle in = d->gfx->GetInputTexture(0, p->time, SPA_TXFMT_ANY);
     if (!in) {
-        logError(d, "no input texture");
-        return false;
+        // Unconnected input: output transparent black like an empty layer instead of
+        // failing the render (SCRATCH logs "OpenGL render failed" for every frame otherwise).
+        logError(d, "no input connected - output is black");
+        d->gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, targetFb);
+        glViewport(0, 0, w, h);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        return true;
     }
     double inTime = p->time;
     const int mask = d->gfx->GetInputParameters ? d->gfx->GetInputParameters(0, p->time, &inTime) : 0;

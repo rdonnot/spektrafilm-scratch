@@ -36,7 +36,31 @@ Times are REST snapshot wall clock per frame, which includes roughly 40 ms of fi
 - The offscreen harness shows the bridge and the CPU path giving bit-identical output.
 - The OFX node also **fails** when its source is smaller than its output, e.g. a 2K clip on a UHD node ("render window does not fit inside the Vulkan source image view"). This node scales the input on the GPU instead.
 
-What remains at UHD with all effects on is GPU work in the film passes, mostly grain and diffusion. That is the next place to optimise.
+## Optimised film passes (2026-11-14, master fc01b0b)
+
+Grain, halation, diffusion, DIR couplers and scanner post were rewritten as fused shared-memory
+kernels, with planar grain layers and grain synthesis split into chunks. The look is held by the
+quality gate against the frozen original renderer: 66/66 checks pass and deterministic effects
+differ at float-rounding level. Each env switch below brings back the original passes.
+
+| All effects | Before | After |
+|---|---|---|
+| UHD, production grain, GPU (`docs/PROFILE_OPTIMISED.md`) | 91.5 ms | **28.4 ms** |
+| UHD, inside SCRATCH, plugin total (log) | 99 ms | **32 ms** |
+| UHD, inside SCRATCH, REST snapshot (OFX node: 193 ms) | 139 ms | **77 ms** |
+| HD, production grain, GPU | 21.7 ms | **7.2 ms** (8.5 ms in SCRATCH) |
+| HD, grain synthesis | 3442 ms | **281 ms** |
+| GPU memory, UHD | 4.3 GB | 3.4 GB |
+
+- **Same picture:** the same UHD frame rendered in SCRATCH before and after gives PSNR 90 dB on the 8-bit output, with a handful of pixels one level off.
+- **Grain synthesis:** it is split into submits of 100 ms or less, so even at 8K it can't trigger the Windows GPU timeout (TDR). It was about 14 s per UHD frame in a single submit.
+- **Switches back to the original passes:**
+  - `SPEKTRAFILM_VULKAN_BLUR_IMPL=legacy`: halation, scanner post, diffusion and DIR;
+  - `SPEKTRAFILM_VULKAN_GRAIN_IMPL=legacy`: grain;
+  - `SPEKTRAFILM_VULKAN_GRAIN_SKIP_NEGLIGIBLE_BLUR=0`: keeps the dye-cloud blur even when it is negligible. With it skipped, UHD differs by at most 3.5e-5 density.
+- **Opt-in, not the reference look:** `SPEKTRAFILM_VULKAN_DIR_TAIL=pyramid2` takes about 2 ms off DIR at UHD, with a worst-case error of 0.99/255.
+- **First run of a new build:** the driver compiles the specialised pipelines once, which takes about 8.5 s on the first frame. Later starts take about 0.1 s thanks to the NVIDIA shader cache.
+- **Where the time goes now (UHD):** camera and print diffusion about 6 ms each (limited by memory bandwidth), DIR 4.5 ms, print/scan 3.3 ms, halation 3 ms, grain 1.9 ms.
 
 ## Layout
 
@@ -47,7 +71,8 @@ What remains at UHD with all effects on is GPU work in the film passes, mostly g
 | `src/SpaParams.*` | SCRATCH controls (pages, layout) and controls -> `spektrafilm::RenderParams` |
 | `core/` | vendored spektrafilm-ofx Vulkan renderer + shaders + generated tables; SPA changes are marked `SPA-EXT`, see `core/UPSTREAM.md` |
 | `tests/BridgeHarness.cpp` | offscreen GL harness: bridge vs CPU path parity and timing, no SCRATCH needed |
-| `tests/BridgeHarness.cpp` `--profile` | per-pass GPU timestamps, tables per pass and effect group (`docs/PROFILE_BASELINE.md`) |
+| `tests/BridgeHarness.cpp` `--profile` | per-pass GPU timestamps, tables per pass and effect group (`docs/PROFILE_BASELINE.md`, `docs/PROFILE_OPTIMISED.md`) |
+| `tools/gpu_lock.py` | exclusive GPU lock for timing / gate runs from several worktrees |
 | `tests/QualityGate.cpp`, `tests/ReferenceDump.cpp`, `core_baseline/` | quality gate: current renderer vs golden references from the frozen original (`docs/QUALITY_GATE.md`) |
 | `tools/make_test_inputs.py` | test inputs for the gate (synthetic chart, portrait) |
 | `tests/ParamsCheck.cpp` | control layout and parameter-mapping checks against a fake SCRATCH control suite |
