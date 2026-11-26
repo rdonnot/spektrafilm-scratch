@@ -2,9 +2,10 @@
 
 ## Upstream
 
-- Repository: the chaert-s/spektrafilm-ofx fork, local checkout at
-  `D:\DEV\OFX\spektrafilm\OFX\SpektraFilm`
-- Branch: `scratch-ui-fix`
+- Repository: [spektrafilm-ofx](https://github.com/chaert-s/spektrafilm-ofx) by Aedan Diez,
+  directory `OFX/SpektraFilm`, taken from the fork
+  [rdonnot/spektrafilm-ofx](https://github.com/rdonnot/spektrafilm-ofx)
+- Branch: `scratch-ui-fix` (two SCRATCH UI fixes on top of upstream `86476af`)
 - Commit: `95950a6` ("Scratch UI compatibility fix (v0.1.9-scratch.1)")
 - Vendored files: `src/SpektraVulkanRenderer.cpp`, `src/SpektraVulkanRenderer.h`,
   `src/SpektraRenderer.h`, `src/SpektraParameters.h`, `src/SpektraProfileCurves.h`,

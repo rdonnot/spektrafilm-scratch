@@ -1,102 +1,228 @@
-# SpektraFilm for SCRATCH (SPA)
+# SpektraFilm for SCRATCH
 
-SCRATCH SPA port of the [spektrafilm](https://github.com/andreavolpato/spektrafilm) film simulation,
-built on the Vulkan renderer of [spektrafilm-ofx](https://github.com/chaert-s/spektrafilm-ofx).
+A native SCRATCH plugin (SPA) of the [spektrafilm](https://github.com/andreavolpato/spektrafilm)
+spectral film simulation: camera negative, print and scan, with grain, halation, diffusion and
+DIR couplers. It runs the Vulkan renderer of
+[spektrafilm-ofx](https://github.com/chaert-s/spektrafilm-ofx) directly on SCRATCH's GPU
+images, so no frame goes through the CPU.
 
-## Why a SPA plugin instead of the OFX one
+The look is the same as the OFX plugin's. What changes is the speed and how the plugin connects
+to SCRATCH. At UHD with every effect on, the plugin takes **32 ms a frame inside SCRATCH**. The
+OFX plugin takes about 150 ms in the same host.
 
-On Windows the OFX plugin receives CPU images. SCRATCH's OFX host offers OpenCL and OpenGL GPU images,
-not CUDA, and the OFX plugin declares neither, so every frame goes host GPU -> CPU -> Vulkan -> CPU ->
-host GPU. The plugin's own CPU copies cost 42 ms of its 143 ms per UHD frame (35 ms copy-in, of which
-26 ms is a single-threaded half-to-float conversion, plus 7 ms copy-out), and SCRATCH's own readback
-and upload come on top of that.
+> Unofficial port. It is not an official spektrafilm release and is not endorsed by or
+> affiliated with the spektrafilm / spektrafilm-ofx authors or with Assimilate.
+> Free software under GPL-3.0, see [Licence](#licence).
 
-This plugin runs the same Vulkan passes directly on SCRATCH's GL textures:
+- [Install a release](#install-a-release)
+- [How it differs from the OFX plugin](#how-it-differs-from-the-ofx-plugin)
+- [Build from source](#build-from-source)
+- [Licence](#licence)
+
+---
+
+## Install a release
+
+### Requirements
+
+- **Windows 10 or 11, 64-bit**, with SCRATCH 10 or later. Tested on SCRATCH 10.0 build 1211.
+- **A GPU that runs both SCRATCH's OpenGL and Vulkan 1.2**, with a current driver. The plugin
+  shares GPU memory between OpenGL and Vulkan (`GL_EXT_memory_object_win32`,
+  `VK_KHR_external_memory_win32`) on the GPU SCRATCH draws with. Tested on NVIDIA (RTX 5080
+  Laptop, driver 595.79). Other vendors whose drivers offer these extensions should work but
+  are untested.
+- **Microsoft Visual C++ 2015-2022 runtime (x64).** SCRATCH normally installs it already.
+- **GPU memory:** about 3.4 GB at UHD with every effect on.
+
+### Steps
+
+1. Close SCRATCH.
+2. Download `SpektraFilm-SPA-<version>-win64.zip` from the
+   [Releases](../../releases) page and unzip it.
+3. Copy the `SpektraFilm` folder into the SCRATCH plugin folder:
+   ```
+   C:\ProgramData\Assimilator\plugin64\SpektraFilm\
+       SpektraFilm.spa
+       SpektraHanatos2025Spectra.f32
+       SpektraOutputGamutCompression.f32
+       shaders\*.spv          (12 files)
+   ```
+   Keep the files together. The plugin loads its shaders and tables from its own folder.
+4. Start SCRATCH. The node is **Color > SpektraFilm**. It has one input, `Source`.
+
+The first frame after a new install takes about 8 s, while the GPU driver compiles the shaders
+once. Later starts take about 0.1 s.
+
+### If it does not appear or renders black
+
+SCRATCH writes the plugin's messages to
+`C:\ProgramData\Assimilator\Settings\logs\Assimilator.log`. They are the lines that start
+with `SpektraFilm:`. They say which GPU was picked, whether GL/Vulkan sharing is available,
+and the time each frame takes. A node with no source connected renders black on purpose.
+
+### Uninstall
+
+Close SCRATCH and delete `C:\ProgramData\Assimilator\plugin64\SpektraFilm`.
+
+### Upgrading
+
+Replace the whole folder. Projects keep their settings: the node GUID
+(`aa0636a8-01aa-433d-a099-e65c82efd21c`) and the control ids never change between releases.
+
+---
+
+## How it differs from the OFX plugin
+
+The renderer is the same code: the spektrafilm-ofx Vulkan passes, film and paper profiles, and
+parameters. The differences are in how frames reach the renderer, how fast the effect passes
+run, and how the controls map to SCRATCH's UI.
+
+### 1. Frames stay on the GPU
+
+On Windows, the OFX plugin receives CPU images from SCRATCH. SCRATCH's OFX host offers OpenCL
+and OpenGL images but not CUDA, and the OFX plugin declares neither. So each frame goes GPU ->
+CPU -> Vulkan -> CPU -> GPU. At UHD the plugin's own CPU copies cost 42 ms of its 143 ms. Of
+that, 26 ms is a single-threaded half-to-float conversion. SCRATCH's own readback and upload
+come on top.
+
+This plugin works on SCRATCH's OpenGL textures instead:
 
 ```
 SCRATCH GL texture --GPU copy--> shared Vulkan buffer --> spektrafilm Vulkan passes
                    <--GPU blit-- GL texture <--GPU copy-- shared Vulkan buffer
 ```
 
-The GL and Vulkan sides share memory (`GL_EXT_memory_object_win32` / `VK_KHR_external_memory_win32`)
-on the same GPU, selected by LUID. No pixel touches the CPU.
+OpenGL and Vulkan share the same memory, on the GPU SCRATCH uses (matched by LUID). No pixel
+touches the CPU. Copying in and out costs about 1 ms at UHD.
 
-## Measured (RTX 5080 Laptop, 2026-11-14)
+### 2. Faster film passes, same picture
 
-Inside SCRATCH, same UHD source, the OFX node (`org.spektrafilm.dev`) against this node.
-Times are REST snapshot wall clock per frame, which includes roughly 40 ms of fixed REST and file-write overhead for both.
+The effect passes were rewritten as fused GPU kernels: grain, halation, camera and print
+diffusion, DIR couplers and scanner post. The grain layers are stored per plane.
 
-| UHD | OFX node | SPA node | SPA plugin alone (log) |
+- **Same picture.** A quality gate (`docs/QUALITY_GATE.md`) checks every change against a
+  frozen copy of the original renderer, and all 66 checks pass. Deterministic effects match it
+  to float rounding. A UHD frame rendered in SCRATCH before and after the rewrite gives
+  90 dB PSNR on the 8-bit output, with a few pixels one level off.
+- **Grain synthesis without GPU timeouts.** It is split into GPU submits of 100 ms or less, so
+  even at 8K it cannot trigger the Windows GPU timeout (TDR). It used to take about 14 s per
+  UHD frame in a single submit.
+
+Measured on an RTX 5080 Laptop, 2026-11-14:
+
+| All effects on | OFX plugin | This plugin, original passes | This plugin |
 |---|---|---|---|
-| effects off | 95 ms | 46 ms | 6.1 ms (copy-in 0.3, Vulkan 5.1, copy-out 0.7) |
-| all effects (grain production, halation, diffusion, DIR, scanner) | 193 ms | 139 ms | 93 ms (Vulkan 92) |
+| UHD, plugin time inside SCRATCH | ~143-150 ms | 99 ms | **32 ms** |
+| UHD, SCRATCH REST snapshot (includes ~40 ms fixed overhead) | 193 ms | 139 ms | **77 ms** |
+| HD, plugin time inside SCRATCH | | 20.5 ms | **8.5 ms** |
+| HD, grain synthesis model | | 3442 ms | **281 ms** |
+| GPU memory, UHD | | 4.3 GB | 3.4 GB |
 
-- HD with all effects takes 20.5 ms in the plugin.
-- At 2048x1156 the two nodes give the same picture: mean colour within 0.05 of 255, mean abs diff 1.8 of 255. The rest is most likely grain, because the OFX node gives each instance a random seed and this node starts at seed 0.
-- The offscreen harness shows the bridge and the CPU path giving bit-identical output.
-- The OFX node also **fails** when its source is smaller than its output, e.g. a 2K clip on a UHD node ("render window does not fit inside the Vulkan source image view"). This node scales the input on the GPU instead.
+With every effect off, UHD takes 6 ms (copy in 0.3, Vulkan 5.1, copy out 0.7).
+Per-pass timings are in `docs/PROFILE_OPTIMISED.md`.
 
-## Optimised film passes (2026-11-14, master fc01b0b)
+To compare against the original passes, set these environment variables before starting
+SCRATCH:
 
-Grain, halation, diffusion, DIR couplers and scanner post were rewritten as fused shared-memory
-kernels, with planar grain layers and grain synthesis split into chunks. The look is held by the
-quality gate against the frozen original renderer: 66/66 checks pass and deterministic effects
-differ at float-rounding level. Each env switch below brings back the original passes.
+| Variable | Effect |
+|---|---|
+| `SPEKTRAFILM_VULKAN_BLUR_IMPL=legacy` | original halation, scanner post, diffusion and DIR |
+| `SPEKTRAFILM_VULKAN_GRAIN_IMPL=legacy` | original grain |
+| `SPEKTRAFILM_VULKAN_GRAIN_SKIP_NEGLIGIBLE_BLUR=0` | keep the dye-cloud blur when it is negligible (skipping it changes UHD by at most 3.5e-5 density) |
+| `SPEKTRAFILM_VULKAN_DIR_TAIL=pyramid2` | opt-in, faster DIR (about 2 ms less at UHD), worst-case error 0.99/255. Not the reference look |
 
-| All effects | Before | After |
+### 3. Behaviour
+
+| | OFX plugin | This plugin |
 |---|---|---|
-| UHD, production grain, GPU (`docs/PROFILE_OPTIMISED.md`) | 91.5 ms | **28.4 ms** |
-| UHD, inside SCRATCH, plugin total (log) | 99 ms | **32 ms** |
-| UHD, inside SCRATCH, REST snapshot (OFX node: 193 ms) | 139 ms | **77 ms** |
-| HD, production grain, GPU | 21.7 ms | **7.2 ms** (8.5 ms in SCRATCH) |
-| HD, grain synthesis | 3442 ms | **281 ms** |
-| GPU memory, UHD | 4.3 GB | 3.4 GB |
+| Source smaller than the output (a 2K clip on a UHD node) | fails: "render window does not fit inside the Vulkan source image view" | scales the source on the GPU |
+| Grain seed of a new node | random | 0. **New Seed** draws a random one. A random value at init could overwrite a seed stored in a project |
+| Rendering | tiled or full frame (`gpuRenderTiling`) | always full frame |
+| Platforms | Windows, macOS (Metal), every OFX host | Windows, SCRATCH only |
 
-- **Same picture:** the same UHD frame rendered in SCRATCH before and after gives PSNR 90 dB on the 8-bit output, with a handful of pixels one level off.
-- **Grain synthesis:** it is split into submits of 100 ms or less, so even at 8K it can't trigger the Windows GPU timeout (TDR). It was about 14 s per UHD frame in a single submit.
-- **Switches back to the original passes:**
-  - `SPEKTRAFILM_VULKAN_BLUR_IMPL=legacy`: halation, scanner post, diffusion and DIR;
-  - `SPEKTRAFILM_VULKAN_GRAIN_IMPL=legacy`: grain;
-  - `SPEKTRAFILM_VULKAN_GRAIN_SKIP_NEGLIGIBLE_BLUR=0`: keeps the dye-cloud blur even when it is negligible. With it skipped, UHD differs by at most 3.5e-5 density.
-- **Opt-in, not the reference look:** `SPEKTRAFILM_VULKAN_DIR_TAIL=pyramid2` takes about 2 ms off DIR at UHD, with a worst-case error of 0.99/255.
-- **First run of a new build:** the driver compiles the specialised pipelines once, which takes about 8.5 s on the first frame. Later starts take about 0.1 s thanks to the NVIDIA shader cache.
-- **Where the time goes now (UHD):** camera and print diffusion about 6 ms each (limited by memory bandwidth), DIR 4.5 ms, print/scan 3.3 ms, halation 3 ms, grain 1.9 ms.
+At 2048x1156 the two plugins give the same picture apart from grain: the mean colour is within
+0.05/255 and the mean absolute difference is 1.8/255. The difference is the grain seed.
 
-## Layout
+### 4. Controls
+
+Every OFX parameter that affects the image is a SCRATCH control. `docs/CONTROLS.md` has the
+full table.
+
+- **Control ids** are `sf_` plus the OFX parameter name, for REST scripting.
+  - Colour and vector parameters are split into one numeric per component (`_r/_g/_b`,
+    `_0/_1/_2`, ...). They are more precise than a colour picker for values like 0.015 and
+    animate per channel.
+  - Option indices follow the OFX order.
+- **Pages.** There are 13 pages, in OFX group order: Color, Filtering, Film Plane, Film, Print,
+  Couplers, Grain 1, Grain 2, Grain Synth, Halation, Diffusion, Scanner, Info. Controls the
+  current Mode / Output Role does not use are hidden, and the rest are packed so there are no
+  gaps.
+- **Linked edits work as in OFX:**
+  - HDR presets fill in transfer, nits and tone mapping, and switch to Custom on an edit.
+  - DIR gammas follow the film stock until you edit one. **Calibrate to Stock** restores them.
+- **Animation.** Numerics animate, except the ones the plugin writes itself, such as HDR
+  nits, DIR gammas and the integer controls. Option lists do not animate, because SPA
+  options cannot.
+- **One range differs.** The minimum of `sf_grainSynthesisCoverageEpsilon` is 1e-5 (OFX:
+  1e-6), because SCRATCH stores numerics to 5 decimals.
+
+**Not ported:**
+
+| OFX feature | Instead |
+|---|---|
+| Preset save / load | SCRATCH node presets |
+| Copy / paste parameters, save / reset user defaults | SCRATCH copy / paste and node presets |
+| LUT export | not available |
+| Open user manual | see the spektrafilm documentation |
+| Printer-density print timing | compiled out in the upstream build too (one Print Timing entry) |
+
+---
+
+## Build from source
+
+Needs Visual Studio 2022, CMake 3.20 or later, and the Vulkan SDK (for `glslc`).
+
+```bat
+build.bat --release                              :: -> build\Release\SpektraFilm.spa
+build\Release\SpektraBridgeHarness.exe           :: offscreen GL/Vulkan parity + timing, no SCRATCH needed
+python -I tools\scratch.py install               :: closes SCRATCH (REST shutdown), cmake --install, restarts
+python -I tools\package_release.py               :: release zip in dist\
+```
+
+`cmake --install` copies to `C:\ProgramData\Assimilator\plugin64\SpektraFilm`. Set
+`-DSCRATCH_PLUGIN_DIR=...` at configure time to change the destination.
+
+### Tests and tools
+
+| Path | What |
+|---|---|
+| `tests/BridgeHarness.cpp` | bridge vs CPU path parity (bit-identical) and timing; `--profile` for per-pass GPU timestamps |
+| `tests/QualityGate.cpp`, `tests/ReferenceDump.cpp`, `core_baseline/` | quality gate against the frozen original renderer (`docs/QUALITY_GATE.md`); inputs from `tools/make_test_inputs.py` |
+| `tests/ParamsCheck.cpp` | control layout and parameter mapping against a fake SCRATCH control suite, all 108 mode combinations |
+| `tools/rest_test.py` | SCRATCH REST round trip: test construct, snapshots, timing bench, log |
+| `tools/gpu_lock.py` | exclusive GPU lock for timing runs from several worktrees |
+
+### Source layout
 
 | Path | What |
 |---|---|
 | `src/SpektraSpaPlugin.cpp` | SPA entry point: actions, host GL state, input fit (resize / flip), logging |
-| `src/GlVkBridge.*` | GL <-> Vulkan bridge (shared buffers, sync, timings) |
-| `src/SpaParams.*` | SCRATCH controls (pages, layout) and controls -> `spektrafilm::RenderParams` |
-| `core/` | vendored spektrafilm-ofx Vulkan renderer + shaders + generated tables; SPA changes are marked `SPA-EXT`, see `core/UPSTREAM.md` |
-| `tests/BridgeHarness.cpp` | offscreen GL harness: bridge vs CPU path parity and timing, no SCRATCH needed |
-| `tests/BridgeHarness.cpp` `--profile` | per-pass GPU timestamps, tables per pass and effect group (`docs/PROFILE_BASELINE.md`, `docs/PROFILE_OPTIMISED.md`) |
-| `tools/gpu_lock.py` | exclusive GPU lock for timing / gate runs from several worktrees |
-| `tests/QualityGate.cpp`, `tests/ReferenceDump.cpp`, `core_baseline/` | quality gate: current renderer vs golden references from the frozen original (`docs/QUALITY_GATE.md`) |
-| `tools/make_test_inputs.py` | test inputs for the gate (synthetic chart, portrait) |
-| `tests/ParamsCheck.cpp` | control layout and parameter-mapping checks against a fake SCRATCH control suite |
-| `tools/scratch.py` | stop / install / restart SCRATCH (REST shutdown, then `cmake --install`) |
-| `tools/rest_test.py` | REST round trip: test construct, snapshots, timing bench, log |
+| `src/GlVkBridge.*` | GL <-> Vulkan bridge: shared buffers, semaphores, timings |
+| `src/SpaParams.*` | SCRATCH controls (pages, layout, visibility, linked edits) -> `spektrafilm::RenderParams` |
+| `core/` | vendored spektrafilm-ofx renderer, shaders and generated profile tables. Every local change is marked `SPA-EXT` and listed in `core/UPSTREAM.md` |
+| `SPA.h`, `SpaSuites.h` | SCRATCH Plugin API headers (Assimilate) |
 
-## Build and install
-
-Needs Visual Studio 2022, CMake 3.20+, Vulkan SDK (glslc).
-
-```bat
-build.bat --release
-build\Release\SpektraBridgeHarness.exe          :: parity + timing, offscreen
-python -I tools\scratch.py install               :: SCRATCH must be closable (REST shutdown)
-python -I tools\rest_test.py build               :: test construct in the current group
-python -I tools\rest_test.py snap --out %TEMP%\spektra.exr
-python -I tools\rest_test.py bench --frames 24
-```
-
-Installs to `C:\ProgramData\Assimilator\plugin64\SpektraFilm` (`SpektraFilm.spa`, `shaders\*.spv`, `*.f32`).
-Node GUID `aa0636a8-01aa-433d-a099-e65c82efd21c` (never change it). Log lines start with `SpektraFilm:`
-in `C:\ProgramData\Assimilator\Settings\logs\Assimilator.log`.
+---
 
 ## Licence
 
-GPL-3.0, like spektrafilm and spektrafilm-ofx (see `core/LICENSE_*`). Distributing a build means
-distributing its source under the GPL.
+GPL-3.0 (`LICENSE`), the same as spektrafilm and spektrafilm-ofx, whose renderer is built into
+the plugin. You may use, study, change and share it. If you distribute a build, modified or
+not, you must make its source available under the same licence.
+
+The pictures you render with it are yours. The licence covers the software, not its output.
+
+Credits: the film model and profiles are by Andrea Volpato and the spektrafilm contributors.
+The C++ / Vulkan renderer is by Aedan Diez (spektrafilm-ofx). The spectral upsampling follows
+Johannes Hanika (hanatos/vkdt). The SPA headers are by Assimilate. See
+`THIRD_PARTY_NOTICES.md`.

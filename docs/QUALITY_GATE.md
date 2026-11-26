@@ -47,7 +47,7 @@ build\Release\baseline\SpektraReferenceDump.exe
     hue sweeps at three exposures, R/G/B/C/M/Y ramps, a zone plate, 1/2/4 px lines and
     checkers, flat patches (grain statistics), and a dark field with small spots up to 20
     linear plus a bright line and disc (halation, diffusion, glare).
-  - `portrait_1920x1080`: `D:\DEV\OFX\spektrafilm\img\test\portrait_leaves_32bit_linear_prophoto_rgb.tif`
+  - `portrait_1920x1080`: spektrafilm's `img/test/portrait_leaves_32bit_linear_prophoto_rgb.tif` (`--photo` or `SPEKTRAFILM_TEST_PHOTO`)
     converted from linear ProPhoto (D50) to linear Rec.2020 (Bradford to D65), +2 EV (the scan
     is dark), scaled to 1080 lines, padded with 0.18 grey. The renderer has no linear ProPhoto
     input, so the input colour space is `LinearRec2020` for every case.

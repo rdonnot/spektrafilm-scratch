@@ -19,7 +19,8 @@ import sys
 
 import numpy as np
 
-DEFAULT_PHOTO = r"D:\DEV\OFX\spektrafilm\img\test\portrait_leaves_32bit_linear_prophoto_rgb.tif"
+# The portrait ships with spektrafilm: img/test/portrait_leaves_32bit_linear_prophoto_rgb.tif.
+DEFAULT_PHOTO = os.environ.get("SPEKTRAFILM_TEST_PHOTO", "portrait_leaves_32bit_linear_prophoto_rgb.tif")
 
 # Linear ProPhoto (ROMM, D50) -> XYZ D50 -> Bradford D50->D65 -> linear Rec.2020.
 PROPHOTO_TO_XYZ_D50 = np.array([[0.7976749, 0.1351917, 0.0313534],

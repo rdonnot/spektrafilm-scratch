@@ -1,14 +1,15 @@
 """Exclusive GPU lock for timing / gate runs shared by several worktrees.
 
-  python -I D:\\DEV\\SpektraSpa\\tools\\gpu_lock.py run -- <command> [args...]
-  python -I D:\\DEV\\SpektraSpa\\tools\\gpu_lock.py status
+  python -I tools\\gpu_lock.py run -- <command> [args...]
+  python -I tools\\gpu_lock.py status
 
-Waits until no other holder has D:\\DEV\\SpektraSpa_wt\\gpu.lock, runs the command, releases.
+Waits until no other holder has the lock file (SPEKTRA_GPU_LOCK, default
+%TEMP%\\spektraspa_gpu.lock), runs the command, releases.
 A lock older than 30 minutes, or whose owner process is gone, is considered stale and taken over.
 """
 import json, os, subprocess, sys, time
 
-LOCK = r"D:\DEV\SpektraSpa_wt\gpu.lock"
+LOCK = os.environ.get("SPEKTRA_GPU_LOCK") or os.path.join(os.environ.get("TEMP", "."), "spektraspa_gpu.lock")
 STALE_S = 30 * 60
 
 
