@@ -9,3 +9,9 @@ tools/.ofx_twin_state.json
 dist/
 SPA.h
 SpaSuites.h
+# development files kept locally, not published
+docs/
+tools/
+tests/
+core_baseline/
+core/reference_ofx/

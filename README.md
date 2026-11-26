@@ -40,5 +40,8 @@ starting with `SpektraFilm:`. Please include them when you
 
 Unofficial port. It is not endorsed by the spektrafilm or spektrafilm-ofx authors or by
 Assimilate. Free software under [GPL-3.0](LICENSE). Credits are in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and building from source is described in
-[docs/BUILDING.md](docs/BUILDING.md).
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+To build from source, you need Visual Studio 2022, CMake 3.20 or later, the Vulkan SDK, and
+`SPA.h` / `SpaSuites.h` from Assimilate's SCRATCH SDK, placed next to `CMakeLists.txt`. Then
+run `build.bat --release`.

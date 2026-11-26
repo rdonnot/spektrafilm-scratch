@@ -13,9 +13,8 @@ The film model, the stock and paper profiles and the profile-generation pipeline
 ## spektrafilm-ofx
 
 Copyright (C) 2026 Aedan Diez. GPL-3.0 (`core/LICENSE_spektrafilm_ofx.txt`).
-The C++ / Vulkan renderer, compute shaders and generated profile tables vendored in `core/`
-(and the frozen copy in `core_baseline/`). Local changes are marked `SPA-EXT` and listed in
-`core/UPSTREAM.md`. The files in `core/generated/` are output of the spektrafilm-ofx GPL
+The C++ / Vulkan renderer, compute shaders and generated profile tables vendored in `core/`.
+Local changes are marked `SPA-EXT` and listed in `core/UPSTREAM.md`. The files in `core/generated/` are output of the spektrafilm-ofx GPL
 source build. No resource from the official spektrafilm OFX binary distributions is included.
 <https://github.com/chaert-s/spektrafilm-ofx>
 
