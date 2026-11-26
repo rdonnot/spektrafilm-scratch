@@ -6,7 +6,7 @@ grain, halation) as a native node for Assimilate SCRATCH. It runs fully on the G
 
 ## Download
 
-**[Latest release](../../releases/latest)**: `SpektraFilm-SPA-<version>-win64.zip`
+**[Latest release](../../releases/latest)** (currently 0.1.0): `SpektraFilm-SPA-<version>-win64.zip`
 
 ## Install
 
