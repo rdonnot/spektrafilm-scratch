@@ -9,9 +9,15 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# ---- SPA SDK (SPA.h + SpaSuites.h next to this file by default) ------------
+# ---- SPA SDK ----------------------------------------------------------------
+# SPA.h and SpaSuites.h come with the SCRATCH SDK from Assimilate and are not part of this
+# repository. Put them next to this file, or pass -DSPA_INCLUDE_DIR=<folder with them>.
 if(NOT DEFINED SPA_INCLUDE_DIR)
     set(SPA_INCLUDE_DIR "${CMAKE_SOURCE_DIR}")
+endif()
+if(NOT EXISTS "${SPA_INCLUDE_DIR}/SPA.h" OR NOT EXISTS "${SPA_INCLUDE_DIR}/SpaSuites.h")
+    message(FATAL_ERROR "SPA.h / SpaSuites.h not found in ${SPA_INCLUDE_DIR}. They come with the "
+                        "SCRATCH SDK from Assimilate: copy them there or set -DSPA_INCLUDE_DIR.")
 endif()
 
 # ---- Vulkan -----------------------------------------------------------------

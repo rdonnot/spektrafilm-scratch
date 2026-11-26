@@ -7,3 +7,5 @@ __pycache__/
 tools/.rest_state.json
 tools/.ofx_twin_state.json
 dist/
+SPA.h
+SpaSuites.h

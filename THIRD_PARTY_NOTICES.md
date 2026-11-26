@@ -27,8 +27,9 @@ The upstream project credits in turn:
 
 ## SCRATCH Plugin API headers
 
-`SPA.h`, `SpaSuites.h`: Copyright (C) 2010 ASSIMILATE BV, distributed under the permission
-notice at the top of each file (use, copy, modify and distribute with the notice kept).
+The plugin is built against `SPA.h` and `SpaSuites.h` from the SCRATCH SDK,
+Copyright (C) 2010 ASSIMILATE BV. They are not included in this repository; get them from
+Assimilate with the SCRATCH SDK.
 
 ## Names
 
